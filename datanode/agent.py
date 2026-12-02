@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from typing import Any, Optional, Tuple
+from wsgiref import handlers
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -136,6 +137,7 @@ class DataNodeAgent:
         self._server_thread: Optional[threading.Thread] = None
         self._hb_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._active_handlers: set[threading.Thread] = set()
         self._registered = False
 
     # ------------------------------------------------------------------
@@ -200,6 +202,12 @@ class DataNodeAgent:
 
         if self._server_thread and self._server_thread.is_alive():
             self._server_thread.join(timeout=2.0)
+
+        with self._lock:
+            handlers = list(self._active_handlers)
+        for t in handlers:
+            if t.is_alive():
+                t.join(timeout=2.0)
 
         logger.info(f"DataNode '{self.node_id}' detenido.")
 
@@ -310,35 +318,42 @@ class DataNodeAgent:
                 break
 
             worker = threading.Thread(
-                target=self._handle_client,
-                args=(conn,),
-                daemon=True,
+             target=self._handle_client,
+             args=(conn,),
+             daemon=True,
             )
+            with self._lock:
+                self._active_handlers.add(worker)
             worker.start()
 
     def _handle_client(self, conn: socket.socket) -> None:
-        with conn:
-            conn.settimeout(self.request_timeout)
-            try:
+        me = threading.current_thread()
+        try:
+            with conn:
+                conn.settimeout(self.request_timeout)
                 try:
-                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-                req, payload = recv_message(conn)
-                resp_header, resp_payload = self.handle_request(req, payload)
-                send_message(conn, resp_header, resp_payload)
-            except (ProtocolError, ConnectionError) as exc:
-                logger.warning(f"Error de protocolo en conexión entrante: {exc}")
-                try:
-                    send_message(conn, make_error_response("EIO", str(exc)))
-                except Exception:
-                    pass
-            except Exception as exc:
-                logger.exception(f"Error interno procesando petición de bloque: {exc}")
-                try:
-                    send_message(conn, make_error_response("EIO", str(exc)))
-                except Exception:
-                    pass
+                    try:
+                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    req, payload = recv_message(conn)
+                    resp_header, resp_payload = self.handle_request(req, payload)
+                    send_message(conn, resp_header, resp_payload)
+                except (ProtocolError, ConnectionError) as exc:
+                    logger.warning(f"Error de protocolo en conexión entrante: {exc}")
+                    try:
+                        send_message(conn, make_error_response("EIO", str(exc)))
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    logger.exception(f"Error interno procesando petición de bloque: {exc}")
+                    try:
+                        send_message(conn, make_error_response("EIO", str(exc)))
+                    except Exception:
+                        pass
+        finally:
+            with self._lock:
+                self._active_handlers.discard(me)
 
     def handle_request(
         self,

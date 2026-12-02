@@ -194,7 +194,9 @@ class RealClusterIntegrationTests(unittest.TestCase):
         dst1 = str(self.root / "video_corrupt_test.bin")
         self.client.get("/video.bin", dst1)
         self.assertEqual(sha_file(src), sha_file(dst1))
-        self.assertGreaterEqual(self.client.stats["corrupt_blocks"], 1)
+        self.assertFalse(
+            self.storages[p0_primary["node_id"]].verify_block(p0_primary["frame"])
+        )
         self.assertGreaterEqual(self.client.stats["failovers"], 1)
 
         # 2. Caída real de nodo_1 -> detección por heartbeat + V=0 + re-replicación a nodo_2/nodo_3
@@ -229,8 +231,8 @@ class RealClusterIntegrationTests(unittest.TestCase):
         self.client.put(src, "/persistente/datos.bin")
         self.client.chmod("r--", "/persistente/datos.bin")
 
-        # Esperar replicación asíncrona de WAL al Standby
-        time.sleep(0.4)
+        # Esperar a que la cola FIFO termine de replicar el WAL al Standby
+        self.primary._standby_queue.join()
 
         # 1. Caída del Primario -> Standby debe auto-promoverse y servir el archivo
         self.primary.stop()

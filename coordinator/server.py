@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import uuid
+import queue
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
@@ -133,6 +134,8 @@ class CoordinatorServer:
         self._server_sock: Optional[socket.socket] = None
         self._running = threading.Event()
         self._gc_thread: Optional[threading.Thread] = None
+        self._standby_queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+        self._standby_thread: Optional[threading.Thread] = None
 
         # Conectar callbacks de tolerancia a fallos en el monitor
         if self.monitor is not None:
@@ -168,13 +171,18 @@ class CoordinatorServer:
             ).start()
 
     def _start_active_services(self) -> None:
-        if self.monitor is not None:
-            self.monitor.start()
-        if self._gc_thread is None or not self._gc_thread.is_alive():
-            self._gc_thread = threading.Thread(
-                target=self._gc_loop, name="GarbageCollector", daemon=True
-            )
-            self._gc_thread.start()
+     if self.monitor is not None:
+         self.monitor.start()
+     if self._gc_thread is None or not self._gc_thread.is_alive():
+         self._gc_thread = threading.Thread(
+             target=self._gc_loop, name="GarbageCollector", daemon=True
+         )
+         self._gc_thread.start()
+     if self._standby_thread is None or not self._standby_thread.is_alive():
+         self._standby_thread = threading.Thread(
+             target=self._standby_sync_loop, name="StandbyReplicator", daemon=True
+         )
+         self._standby_thread.start()
 
     def _accept_loop(self) -> None:
         while self._running.is_set():
@@ -197,21 +205,24 @@ class CoordinatorServer:
             ).start()
 
     def stop(self) -> None:
-        """Detiene ordenadamente el servidor, el monitor y los hilos auxiliares."""
-        logger.info("Deteniendo servidor Coordinador...")
-        self._running.clear()
-        if self.monitor is not None:
-            try:
-                self.monitor.stop()
-            except Exception as exc:
-                logger.warning(f"Error deteniendo monitor: {exc}")
+     """Detiene ordenadamente el servidor, el monitor y los hilos auxiliares."""
+     logger.info("Deteniendo servidor Coordinador...")
+     self._running.clear()
+     self._standby_queue.put(None)
+     if self._standby_thread is not None and self._standby_thread.is_alive():
+         self._standby_thread.join(timeout=1.5)
+     if self.monitor is not None:
+         try:
+             self.monitor.stop()
+         except Exception as exc:
+             logger.warning(f"Error deteniendo monitor: {exc}")
 
-        if self._server_sock is not None:
-            try:
-                self._server_sock.close()
-            except OSError:
-                pass
-            self._server_sock = None
+     if self._server_sock is not None:
+         try:
+             self._server_sock.close()
+         except OSError:
+             pass
+         self._server_sock = None
 
     def _recover_state(self) -> None:
         """Restaura snapshot y reproduce entradas pendientes del WAL en memoria."""
@@ -259,13 +270,16 @@ class CoordinatorServer:
 
         try:
             if op == "REGISTER_NODE":
-                self.block_table.register_node(
-                    node_id=p["node_id"],
-                    host=p["host"],
-                    port=int(p["port"]),
-                    capacity_mb=int(p["capacity_mb"]),
-                    existing_blocks=p.get("existing_blocks", []),
-                )
+             fr = p.get("frame_range")
+             forced = (int(fr[0]), int(fr[1])) if isinstance(fr, (list, tuple)) and len(fr) == 2 else None
+             self.block_table.register_node(
+                 node_id=p["node_id"],
+                 host=p["host"],
+                 port=int(p["port"]),
+                 capacity_mb=int(p["capacity_mb"]),
+                 existing_blocks=p.get("existing_blocks", []),
+                 forced_frame_range=forced,
+             )
             elif op == "COMMIT_WRITE":
                 path = p["path"]
                 existing = self.inodes.get_inode(path)
@@ -1070,38 +1084,44 @@ class CoordinatorServer:
         return make_ok_response(message="Metadatos sincronizados en Standby")
 
     def _persist_and_replicate(self, op: str, payload: dict[str, Any]) -> None:
-        """Guarda en WAL, consolida snapshot periódico y replica asíncronamente al Standby."""
-        if self.wal is None:
-            return
-        entry = self.wal.append(op, payload)
+     """Guarda en WAL, consolida snapshot periódico y encola envío FIFO al Standby."""
+     if self.wal is None:
+         return
+     entry = self.wal.append(op, payload)
 
-        snapshot: Optional[dict[str, Any]] = None
-        if self.wal.ops_since_snapshot >= self.wal.snapshot_interval:
-            snapshot = self.wal.save_snapshot(
-                self.block_table.to_dict(), self.inodes.to_dict()
-            )
-            logger.info(f"Snapshot consolidado en disco (seq={self.wal.seq}).")
+     snapshot: Optional[dict[str, Any]] = None
+     if self.wal.ops_since_snapshot >= self.wal.snapshot_interval:
+         snapshot = self.wal.save_snapshot(
+             self.block_table.to_dict(), self.inodes.to_dict()
+         )
+         logger.info(f"Snapshot consolidado en disco (seq={self.wal.seq}).")
 
-        if self.standby_addr and not self.is_standby:
-            host, port = self.standby_addr
-            if (host, int(port)) != (self.host, self.port):
-                msg: dict[str, Any] = {"action": Actions.SYNC_META}
-                if snapshot is not None:
-                    msg["snapshot"] = snapshot
-                else:
-                    msg["entry"] = entry
-                threading.Thread(
-                    target=self._push_to_standby,
-                    args=(host, int(port), msg),
-                    daemon=True,
-                ).start()
+     if self.standby_addr and not self.is_standby:
+         host, port = self.standby_addr
+         if (host, int(port)) != (self.host, self.port):
+             msg: dict[str, Any] = {"action": Actions.SYNC_META}
+             if snapshot is not None:
+                 msg["snapshot"] = snapshot
+             else:
+                 msg["entry"] = entry
+             self._standby_queue.put(msg)
 
-    @staticmethod
-    def _push_to_standby(host: str, port: int, msg: dict[str, Any]) -> None:
-        try:
-            send_request(host, port, msg, timeout=2.0)
-        except Exception:
-            pass
+    def _standby_sync_loop(self) -> None:
+     """Envía entradas WAL y snapshots al Standby en orden estricto FIFO."""
+     while True:
+         msg = self._standby_queue.get()
+         try:
+             if msg is None:
+                 break
+             if not self._running.is_set() or not self.standby_addr:
+                 continue
+             host, port = self.standby_addr
+             try:
+                 send_request(host, int(port), msg, timeout=1.5)
+             except Exception:
+                 pass
+         finally:
+             self._standby_queue.task_done()
 
     def _rollback_frames(self, frame_ids: list[int]) -> None:
         """Libera marcos en la tabla global y ordena DELETE_BLOCK a los DataNodes."""

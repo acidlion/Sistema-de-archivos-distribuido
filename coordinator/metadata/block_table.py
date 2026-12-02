@@ -57,10 +57,12 @@ class BlockTable:
         port: int,
         capacity_mb: int,
         existing_blocks: Optional[list[str]] = None,
+        forced_frame_range: Optional[tuple[int, int]] = None,
     ) -> tuple[int, int]:
         """
         Asigna o recupera el rango contiguo de marcos físicos [start, end] para un DataNode.
-        Si el nodo ya existía (reconexión o recuperación WAL), preserva sus marcos previos.
+        Si se pasa `forced_frame_range` (recuperación WAL / Standby), respeta exactamente
+        ese rango para mantener correspondencia 1:1 con el Coordinador Primario.
         """
         existing_blocks = existing_blocks or []
 
@@ -71,9 +73,15 @@ class BlockTable:
             node["alive"] = True
             return (int(node["start_frame"]), int(node["end_frame"]))
 
-        start_frame = self.total_frames
-        end_frame = start_frame + int(capacity_mb) - 1
-        self.total_frames += int(capacity_mb)
+        if forced_frame_range is not None:
+            start_frame = int(forced_frame_range[0])
+            end_frame = int(forced_frame_range[1])
+            self.total_frames = max(self.total_frames, end_frame + 1)
+        else:
+            start_frame = self.total_frames
+            end_frame = start_frame + int(capacity_mb) - 1
+            self.total_frames += int(capacity_mb)
+
         self._expand_bitmap(self.total_frames)
 
         self.nodes[node_id] = {
@@ -98,7 +106,7 @@ class BlockTable:
                 "inode_id": None,
                 "path": None,
                 "page_num": None,
-                "role": None,  # 'PRIMARY' o 'REPLICA'
+                "role": None,
                 "checksum": None,
                 "size": 0,
             }
