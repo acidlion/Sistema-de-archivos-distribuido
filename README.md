@@ -28,9 +28,9 @@ Para evitar puntos únicos de falla —garantizando que **cualquier equipo conec
 
 La capacidad total del sistema distribuido es la suma en MB de las carpetas `espacioCompartido` de los nodos registrados (1 marco físico = 1 MB). Cada archivo mantiene su propia tabla de páginas donde cada página lógica apunta a una lista de **PTEs empaquetadas en un entero** (una por réplica en nodos distintos):
 
-$$
-\text{PTE} = (\text{num\_marco} \mathbin{\texttt{<<}} 5) \mathbin{\texttt{|}} \text{bits\_control}
-$$
+```math
+\text{PTE} = (\text{num\_marco} \ll 5) \mathbin{|} \text{bits\_control}
+```
 
 | Bit | Máscara | Nombre | Función en el DFS |
 | :---: | :---: | :--- | :--- |
