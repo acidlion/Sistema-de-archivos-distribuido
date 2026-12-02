@@ -1,1 +1,0 @@
-{"seq": 3, "timestamp": 1796200139.1857371, "op": "REGISTER_NODE", "payload": {"node_id": "nodo_3", "host": "127.0.0.1", "port": 6003, "capacity_mb": 70, "frame_range": [140, 209], "existing_blocks": []}}
