@@ -1,0 +1,21 @@
+{
+  "block_size": 1048576,
+  "replication_factor": 2,
+  "heartbeat_interval": 3,
+  "failure_timeout": 9,
+
+  "coordinator": { "host": "127.0.0.1", "port": 5000 },
+  "standby":     { "host": "127.0.0.1", "port": 5001 },
+
+  "datanode": {
+    "host": "0.0.0.0",
+    "advertise_host": "127.0.0.1",
+    "port": 6001,
+    "capacity_mb": 70,
+    "storage_dir": "espacioCompartido"
+  },
+
+  "metadata": { "dir": "coordinator_data", "snapshot_interval": 60 },
+
+  "client": { "timeout": 10, "retries": 2, "parallel_transfers": 4 }
+}
