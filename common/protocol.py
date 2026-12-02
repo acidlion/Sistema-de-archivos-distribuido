@@ -1,4 +1,5 @@
 """
+common/protocol.py
 Protocolo binario sobre TCP con framing de longitud fija (4 bytes uint32 Big-Endian)
 para transportar encabezados JSON UTF-8 y bloques binarios de hasta 1 MB sin
 fragmentación ni paquetes pegados.
@@ -7,7 +8,7 @@ fragmentación ni paquetes pegados.
 import json
 import socket
 import struct
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 # Constantes de framing y límites de seguridad
 HEADER_LEN_BYTES = 4
@@ -29,6 +30,8 @@ class Actions:
     GET_BLOCK = "GET_BLOCK"
     REPLICATE_BLOCK = "REPLICATE_BLOCK"
     DELETE_BLOCK = "DELETE_BLOCK"
+    VERIFY_BLOCK = "VERIFY_BLOCK"
+    STATS = "STATS"
     FS_CMD = "FS_CMD"
     SYNC_META = "SYNC_META"
 
@@ -82,7 +85,6 @@ def send_message(
             f"Payload excede el tamaño máximo permitido ({payload_len} > {MAX_PAYLOAD_SIZE})"
         )
 
-    # Copia superficial para no mutar el diccionario original del llamador
     wire_header = dict(header)
     wire_header["payload_size"] = payload_len
 
@@ -149,13 +151,20 @@ def send_request(
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             send_message(sock, header, payload)
             return recv_message(sock)
     except OSError as exc:
         raise ProtocolError(f"No se pudo conectar con {host}:{port} -> {exc}") from exc
 
 
-def make_ok_response(data: Dict[str, Any] = None, message: str = "OK") -> Dict[str, Any]:
+def make_ok_response(
+    data: Optional[Dict[str, Any]] = None,
+    message: str = "OK",
+) -> Dict[str, Any]:
     """Construye un diccionario estándar de respuesta exitosa."""
     resp: Dict[str, Any] = {"status": "OK", "message": message}
     if data:
@@ -164,9 +173,18 @@ def make_ok_response(data: Dict[str, Any] = None, message: str = "OK") -> Dict[s
 
 
 def make_error_response(error_code: str, message: str) -> Dict[str, Any]:
-    """Construye un diccionario estándar de respuesta con error."""
+    """
+    Construye un diccionario estándar de respuesta con error.
+    Incluye tanto 'error' (contrato de client/api.py) como 'message'.
+    """
     return {
         "status": "ERROR",
         "error_code": error_code,
+        "error": message,
         "message": message,
     }
+
+
+# Alias esperados por client/api.py (Integrante 4)
+send_msg = send_message
+recv_msg = recv_message

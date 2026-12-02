@@ -1,22 +1,28 @@
+"""
+coordinator/monitor.py
+Vigila heartbeats de DataNodes, detecta caídas y recuperaciones, y dispara
+callbacks para invalidación de PTEs (V=0) y re-replicación automática.
+"""
 from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 
-OnNodeDownCallback = Callable[[str, dict[str, Any]], None]
+OnNodeEventCallback = Callable[[str, dict[str, Any]], None]
 
 
 class NodeMonitor:
-    """Vigila heartbeats de DataNodes, detecta caídas, coordina re-replicación y rol Standby."""
+    """Vigila heartbeats de DataNodes, detecta caídas y coordina re-replicación."""
 
     def __init__(
         self,
-        heartbeat_timeout: float = 6.0,
+        heartbeat_timeout: float = 9.0,
         check_interval: float = 1.0,
-        standby_node_id: str | None = None,
-        on_node_down: OnNodeDownCallback | None = None,
+        standby_node_id: Optional[str] = None,
+        on_node_down: Optional[OnNodeEventCallback] = None,
+        on_node_up: Optional[OnNodeEventCallback] = None,
     ) -> None:
         if heartbeat_timeout <= 0:
             raise ValueError("heartbeat_timeout debe ser mayor que 0.")
@@ -27,12 +33,13 @@ class NodeMonitor:
         self.check_interval = float(check_interval)
         self.standby_node_id = standby_node_id
         self.on_node_down = on_node_down
+        self.on_node_up = on_node_up
 
         self._nodes: dict[str, dict[str, Any]] = {}
         self._down_notified: set[str] = set()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
         """Inicia el hilo periódico de vigilancia de heartbeats."""
@@ -53,13 +60,23 @@ class NodeMonitor:
             self._thread.join(timeout=2.0)
         self._thread = None
 
-    def set_standby_node(self, node_id: str | None) -> None:
-        """Define qué nodo cumple el rol de Standby."""
+    def set_standby_node(self, node_id: Optional[str]) -> None:
         with self._lock:
             self.standby_node_id = node_id
 
-    def register_node(self, node_id: str, host: str, port: int, capacity_mb: float) -> dict[str, Any]:
-        """Registra o actualiza un DataNode en el monitor."""
+    @staticmethod
+    def _coerce_block_count(active_blocks: Any) -> int:
+        if isinstance(active_blocks, (list, tuple, set)):
+            return len(active_blocks)
+        try:
+            return int(active_blocks)
+        except (TypeError, ValueError):
+            return 0
+
+    def register_node(
+        self, node_id: str, host: str, port: int, capacity_mb: float
+    ) -> dict[str, Any]:
+        """Registra o reactiva un DataNode en el monitor."""
         now = time.time()
         with self._lock:
             existing = self._nodes.get(node_id, {})
@@ -74,6 +91,7 @@ class NodeMonitor:
                 "used_mb": used_mb,
                 "active_blocks": active_blocks,
                 "status": "ONLINE",
+                "state": "ACTIVO",
                 "role": "STANDBY" if self.standby_node_id == node_id else "ACTIVE",
                 "last_heartbeat": now,
                 "registered_at": existing.get("registered_at", now),
@@ -82,10 +100,18 @@ class NodeMonitor:
             self._down_notified.discard(node_id)
             return dict(record)
 
-    def record_heartbeat(self, node_id: str, used_mb: float, active_blocks: int) -> dict[str, Any]:
-        """Registra un heartbeat recibido y actualiza métricas y estado del nodo."""
+    def record_heartbeat(
+        self, node_id: str, used_mb: float, active_blocks: Any
+    ) -> dict[str, Any]:
+        """Registra un heartbeat recibido y notifica si el nodo volvió tras una caída."""
         now = time.time()
+        blk_count = self._coerce_block_count(active_blocks)
+        recovered_snapshot: Optional[dict[str, Any]] = None
+
         with self._lock:
+            was_down = (
+                node_id in self._nodes and self._nodes[node_id].get("status") == "DOWN"
+            )
             if node_id not in self._nodes:
                 self._nodes[node_id] = {
                     "node_id": node_id,
@@ -93,8 +119,9 @@ class NodeMonitor:
                     "port": 0,
                     "capacity_mb": 0.0,
                     "used_mb": float(used_mb),
-                    "active_blocks": int(active_blocks),
+                    "active_blocks": blk_count,
                     "status": "ONLINE",
+                    "state": "ACTIVO",
                     "role": "STANDBY" if self.standby_node_id == node_id else "ACTIVE",
                     "last_heartbeat": now,
                     "registered_at": now,
@@ -102,16 +129,27 @@ class NodeMonitor:
             else:
                 node = self._nodes[node_id]
                 node["used_mb"] = float(used_mb)
-                node["active_blocks"] = int(active_blocks)
+                node["active_blocks"] = blk_count
                 node["last_heartbeat"] = now
                 node["status"] = "ONLINE"
+                node["state"] = "ACTIVO"
                 node["role"] = "STANDBY" if self.standby_node_id == node_id else "ACTIVE"
 
             self._down_notified.discard(node_id)
-            return dict(self._nodes[node_id])
+            snapshot = dict(self._nodes[node_id])
+            if was_down:
+                recovered_snapshot = snapshot
+
+        if recovered_snapshot is not None and self.on_node_up is not None:
+            try:
+                self.on_node_up(node_id, recovered_snapshot)
+            except Exception:
+                pass
+
+        return snapshot
 
     def check_timeouts(self) -> list[dict[str, Any]]:
-        """Evalúa qué nodos superaron el timeout de heartbeat y dispara re-replicación si aplica."""
+        """Evalúa qué nodos superaron el timeout y dispara `on_node_down`."""
         now = time.time()
         newly_down: list[tuple[str, dict[str, Any]]] = []
 
@@ -121,6 +159,7 @@ class NodeMonitor:
                 if elapsed > self.heartbeat_timeout:
                     if node.get("status") != "DOWN":
                         node["status"] = "DOWN"
+                        node["state"] = "CAIDO"
                     if node_id not in self._down_notified:
                         self._down_notified.add(node_id)
                         newly_down.append((node_id, dict(node)))
@@ -135,20 +174,26 @@ class NodeMonitor:
         return [snap for _nid, snap in newly_down]
 
     def get_nodes_status(self) -> list[dict[str, Any]]:
-        """Devuelve la lista del estado actual de todos los nodos registrados."""
+        """Devuelve el estado actual de todos los nodos registrados."""
         now = time.time()
         with self._lock:
             result: list[dict[str, Any]] = []
             for node_id, node in self._nodes.items():
                 item = dict(node)
-                item["seconds_since_heartbeat"] = round(max(0.0, now - float(node["last_heartbeat"])), 3)
+                item["seconds_since_heartbeat"] = round(
+                    max(0.0, now - float(node["last_heartbeat"])), 3
+                )
+                item["state"] = "ACTIVO" if item.get("status") == "ONLINE" else "CAIDO"
                 item["role"] = "STANDBY" if self.standby_node_id == node_id else "ACTIVE"
                 result.append(item)
             return result
 
     def _monitor_loop(self) -> None:
-        """Ciclo en segundo plano que revisa periódicamente timeouts."""
         while not self._stop_event.is_set():
             self.check_timeouts()
             if self._stop_event.wait(self.check_interval):
                 break
+
+
+# Alias de compatibilidad
+ClusterMonitor = NodeMonitor
