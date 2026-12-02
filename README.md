@@ -29,7 +29,7 @@ Para evitar puntos únicos de falla —garantizando que **cualquier equipo conec
 La capacidad total del sistema distribuido es la suma en MB de las carpetas `espacioCompartido` de los nodos registrados (1 marco físico = 1 MB). Cada archivo mantiene su propia tabla de páginas donde cada página lógica apunta a una lista de **PTEs empaquetadas en un entero** (una por réplica en nodos distintos):
 
 $$
-\text{PTE} = (\text{num\_marco} \ll 5) \mathbin{|} \text{bits\_control}
+\text{PTE} = (\text{num\_marco} \mathbin{\texttt{<<}} 5) \mathbin{\texttt{|}} \text{bits\_control}
 $$
 
 | Bit | Máscara | Nombre | Función en el DFS |
@@ -40,7 +40,8 @@ $$
 | **3** | `0x08` | **L** (Lectura) | Sincronizado con el permiso global `r` (`chmod`). Si es `0`, deniega lectura (`EACCES`). |
 | **4** | `0x10` | **E** (Escritura) | Sincronizado con el permiso global `w` (`chmod`). Si es `0`, protege contra sobrescritura y borrado (`EACCES`). |
 
-Dado un desplazamiento virtual $D$ y un tamaño de bloque $B = 2^{20}\text{ bytes}$:
+Dado un desplazamiento virtual $D$ y un tamaño de bloque $B = 2^{20}$ bytes:
+
 $$
 \text{Página lógica} = \left\lfloor \frac{D}{2^{20}} \right\rfloor
 $$
