@@ -1,5 +1,4 @@
-"""client/api.py — Integrante 4
-
+"""
 API del cliente del sistema de archivos distribuido. La usan tanto la CLI
 (client/cli.py) como la GUI (client/gui.py).
 
@@ -198,14 +197,34 @@ class DFSClient:
         cls = _ERROR_CLASSES.get(resp.get("error_code", ""), DFSError)
         raise cls(msg, resp.get("error_code") or None)
 
+    def _learn_peers(self, peers) -> None:
+        """Registra dinámicamente los coordinadores candidatos anunciados por el clúster."""
+        if not isinstance(peers, list):
+            return
+        with self._addr_lock:
+            for item in peers:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    addr = (str(item[0]), int(item[1]))
+                    if addr[0] not in ("", "0.0.0.0") and addr[1] > 0 and addr not in self._coord_addrs:
+                        self._coord_addrs.append(addr)
+
     def _coord(self, header: dict, payload: bytes = b"") -> dict:
-        """Petición al Coordinador con reintentos y salto al Standby."""
+        """Petición al Coordinador con reintentos, seguimiento de REDIRECT y descubrimiento de pares."""
         idem = _is_idempotent(header)
         last: Optional[Exception] = None
         for attempt in range(self.retries + 1):
             with self._addr_lock:
                 addrs = list(self._coord_addrs)
-            for addr in addrs:
+
+            tried = set()
+            idx = 0
+            while idx < len(addrs):
+                addr = addrs[idx]
+                idx += 1
+                if addr in tried:
+                    continue
+                tried.add(addr)
+
                 try:
                     resp, _ = self._request(addr, header, payload)
                 except DFSConnectionError as exc:
@@ -213,14 +232,37 @@ class DFSClient:
                     if exc.sent and not idem:      # evita duplicar ALLOCATE/mkdir/rm...
                         raise
                     continue
-                with self._addr_lock:              # el que respondió pasa al frente
+
+                self._learn_peers(resp.get("peers"))
+
+                if resp.get("status") != "OK":
+                    code = resp.get("error_code")
+                    if code == "REDIRECT" and isinstance(resp.get("leader"), (list, tuple)):
+                        ldr = (str(resp["leader"][0]), int(resp["leader"][1]))
+                        with self._addr_lock:
+                            if ldr in self._coord_addrs:
+                                self._coord_addrs.remove(ldr)
+                            self._coord_addrs.insert(0, ldr)
+                        if ldr not in tried:
+                            addrs.insert(idx, ldr)
+                        continue
+                    if code == "STANDBY_READ_ONLY":
+                        last = DFSError(resp.get("error") or "elección de líder en curso", code)
+                        with self._addr_lock:
+                            for candidate in self._coord_addrs:
+                                if candidate not in tried and candidate not in addrs:
+                                    addrs.append(candidate)
+                        continue
+
+                with self._addr_lock:              # el líder que respondió pasa al frente
                     if addr in self._coord_addrs:
                         self._coord_addrs.remove(addr)
                         self._coord_addrs.insert(0, addr)
                 return self._check(resp)
+
             if attempt < self.retries:
                 self._bump("retries")
-                time.sleep(0.15 * (attempt + 1))
+                time.sleep(0.2 * (attempt + 1))
         raise DFSConnectionError(f"No se pudo contactar al Coordinador ({last})")
 
     def _parallel(self, fn, items):

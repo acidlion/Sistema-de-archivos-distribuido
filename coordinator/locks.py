@@ -1,5 +1,4 @@
 """
-coordinator/locks.py
 Primitivas de sincronización y control de concurrencia para el Coordinador:
   - ReadWriteLock por i-nodo: múltiples lectores concurrentes, escritura exclusiva
     con prevención de inanición de escritores.

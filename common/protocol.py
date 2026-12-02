@@ -1,5 +1,4 @@
 """
-common/protocol.py
 Protocolo binario sobre TCP con framing de longitud fija (4 bytes uint32 Big-Endian)
 para transportar encabezados JSON UTF-8 y bloques binarios de hasta 1 MB sin
 fragmentación ni paquetes pegados.
@@ -13,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 # Constantes de framing y límites de seguridad
 HEADER_LEN_BYTES = 4
 HEADER_FORMAT = "!I"  # Entero sin signo de 32 bits en orden de red (Big-Endian)
-MAX_HEADER_SIZE = 64 * 1024          # 64 KB máximo para metadatos JSON
+MAX_HEADER_SIZE = 512 * 1024         # 512 KB (permite snapshots JSON completos en REQUEST_SYNC)
 MAX_PAYLOAD_SIZE = 2 * 1024 * 1024   # 2 MB máximo por trama (margen sobre 1 MB)
 DEFAULT_TIMEOUT = 10.0
 
@@ -34,6 +33,11 @@ class Actions:
     STATS = "STATS"
     FS_CMD = "FS_CMD"
     SYNC_META = "SYNC_META"
+    # Acciones de clúster simétrico y elección de líder (Algoritmo Bully)
+    REGISTER_PEER = "REGISTER_PEER"
+    REQUEST_SYNC = "REQUEST_SYNC"
+    ELECTION = "ELECTION"
+    COORDINATOR = "COORDINATOR"
 
 
 class ProtocolError(Exception):
@@ -42,9 +46,8 @@ class ProtocolError(Exception):
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
     """
-    Lee exactamente `num_bytes` desde el socket TCP.
-    En TCP una llamada a recv() puede devolver menos bytes de los solicitados
-    (especialmente al transferir bloques de 1 MB), por lo que se acumula en bucle.
+    Lee exactamente `num_bytes` desde el socket TCP acumulando en bucle
+    para evitar lecturas parciales en bloques grandes.
     """
     if num_bytes == 0:
         return b""
@@ -172,17 +175,24 @@ def make_ok_response(
     return resp
 
 
-def make_error_response(error_code: str, message: str) -> Dict[str, Any]:
+def make_error_response(
+    error_code: str,
+    message: str,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
     Construye un diccionario estándar de respuesta con error.
     Incluye tanto 'error' (contrato de client/api.py) como 'message'.
     """
-    return {
+    resp: Dict[str, Any] = {
         "status": "ERROR",
         "error_code": error_code,
         "error": message,
         "message": message,
     }
+    if extra:
+        resp.update(extra)
+    return resp
 
 
 # Alias esperados por client/api.py (Integrante 4)

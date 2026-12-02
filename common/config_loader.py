@@ -1,5 +1,4 @@
-"""common/config_loader.py — Integrante 4
-
+"""
 Carga y valida config.json. Todos los módulos del proyecto (Coordinador,
 DataNodes y Cliente) deben usar load_config() en lugar de leer el JSON a mano.
 

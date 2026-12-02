@@ -1,5 +1,4 @@
 """
-coordinator/metadata/inodes.py
 Tabla de I-nodos, Árbol de Directorios (Namespace), Permisos Globales (rwx)
 y conexión directa con la MMU bit a bit (PTEs V/M/R/L/E).
 """
@@ -46,9 +45,9 @@ class InodeManager:
             }
         }
 
-    # ------------------------------------------------------------------
+   
     # UTILIDADES DE RUTAS Y PERMISOS
-    # ------------------------------------------------------------------
+   
     @staticmethod
     def _normalize_path(path: str) -> list[str]:
         clean = str(path or "").replace("\\", "/").strip()
@@ -108,9 +107,9 @@ class InodeManager:
         """Retorna el diccionario del i-nodo correspondiente a `path`, o None si no existe."""
         return self._resolve_path(path, check_traverse=False)
 
-    # ------------------------------------------------------------------
+   
     # OPERACIONES DE DIRECTORIO Y ARCHIVO
-    # ------------------------------------------------------------------
+    
     def mkdir(self, path: str, permissions: str = "rwx") -> dict[str, Any]:
         """Crea un nuevo directorio verificando permiso 'w' en el directorio padre."""
         parent, dir_name = self._resolve_parent(path)
@@ -367,9 +366,9 @@ class InodeManager:
             "page_table_hex": [[hex(p) for p in row] for row in inode["page_table"]],
         }
 
-    # ------------------------------------------------------------------
+    
     # TOLERANCIA A FALLOS: BITS V DE PTE Y RE-REPLICACIÓN
-    # ------------------------------------------------------------------
+    
     def mark_node_frames_validity(self, node_id: str, valid: bool) -> int:
         """
         Actualiza el bit V (Válida) en todas las PTEs cuyos marcos pertenecen a `node_id`.
@@ -457,9 +456,9 @@ class InodeManager:
         inode["modified_at"] = time.time()
         return True
 
-    # ------------------------------------------------------------------
+   
     # INSPECCIÓN `stat` Y FORMATO BIN/DEC/HEX PARA CLI Y GUI
-    # ------------------------------------------------------------------
+    
     def stat(self, path: str, virtual_offset: Optional[int] = None) -> dict[str, Any]:
         """
         Retorna metadatos detallados del i-nodo, tabla de páginas completa y, si se provee
@@ -600,9 +599,8 @@ class InodeManager:
 
         return "\n".join(lines)
 
-    # ------------------------------------------------------------------
+   
     # SERIALIZACIÓN PARA SNAPSHOTS
-    # ------------------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
         """Serializa el árbol de i-nodos para snapshots del WAL."""
         return {

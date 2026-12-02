@@ -1,11 +1,10 @@
 """
-datanode/agent.py
 Agente servidor TCP de bloques y emisor de heartbeats para un DataNode.
 Usa el protocolo binario de common/protocol.py (sin Base64) y soporta:
-  - Registro y heartbeats con failover hacia Coordinador Standby.
+  - Descubrimiento dinámico de pares coordinadores (`peers`) y seguimiento de `REDIRECT`.
   - PUT_BLOCK / GET_BLOCK / DELETE_BLOCK / VERIFY_BLOCK / STATS.
   - REPLICATE_BLOCK (re-replicación directa nodo-a-nodo).
-  - Ejecución directa por CLI en localhost o red LAN multi-equipo.
+  - Cierre limpio de hilos activos y ejecución directa por CLI.
 """
 from __future__ import annotations
 
@@ -19,7 +18,6 @@ import sys
 import threading
 import time
 from typing import Any, Optional, Tuple
-from wsgiref import handlers
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -97,6 +95,7 @@ class DataNodeAgent:
         coordinator_port: int = 5000,
         standby_host: Optional[str] = None,
         standby_port: Optional[int] = None,
+        peer_addrs: Optional[list[Tuple[str, int]]] = None,
         heartbeat_interval: float = 3.0,
         request_timeout: float = 10.0,
     ) -> None:
@@ -131,6 +130,10 @@ class DataNodeAgent:
             standby_addr = (self.standby_host, self.standby_port)
             if standby_addr not in self._coord_addrs:
                 self._coord_addrs.append(standby_addr)
+        for p in peer_addrs or []:
+            addr = (str(p[0]), int(p[1]))
+            if addr[0] not in ("", "0.0.0.0") and addr[1] > 0 and addr not in self._coord_addrs:
+                self._coord_addrs.append(addr)
 
         self._stop_event = threading.Event()
         self._server_sock: Optional[socket.socket] = None
@@ -140,9 +143,24 @@ class DataNodeAgent:
         self._active_handlers: set[threading.Thread] = set()
         self._registered = False
 
-    # ------------------------------------------------------------------
+    def _learn_peers(self, peers: Any) -> None:
+        """Agrega a la lista de coordinadores los pares anunciados por el líder."""
+        if not isinstance(peers, list):
+            return
+        with self._lock:
+            for item in peers:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    addr = (str(item[0]), int(item[1]))
+                    if addr[0] not in ("", "0.0.0.0") and addr[1] > 0 and addr not in self._coord_addrs:
+                        self._coord_addrs.append(addr)
+
+    def _promote_coord_addr(self, addr: Tuple[str, int]) -> None:
+        with self._lock:
+            if addr in self._coord_addrs:
+                self._coord_addrs.remove(addr)
+            self._coord_addrs.insert(0, addr)
+
     # CICLO DE VIDA
-    # ------------------------------------------------------------------
     def start(self, register_with_coordinator: bool = True) -> None:
         """Inicia el servidor TCP del DataNode y el hilo de heartbeats."""
         if self._server_thread and self._server_thread.is_alive():
@@ -156,7 +174,6 @@ class DataNodeAgent:
         srv.listen(64)
         srv.settimeout(0.5)
         self._server_sock = srv
-        # Actualiza puerto real si se enlazó al puerto efímero 0 (útil en tests)
         self.port = int(srv.getsockname()[1])
 
         self._server_thread = threading.Thread(
@@ -187,7 +204,7 @@ class DataNodeAgent:
         self._hb_thread.start()
 
     def stop(self) -> None:
-        """Detiene limpiamente el hilo de heartbeats y el servidor TCP."""
+        """Detiene limpiamente el hilo de heartbeats, el servidor y los manejadores activos."""
         self._stop_event.set()
 
         if self._server_sock is not None:
@@ -211,26 +228,48 @@ class DataNodeAgent:
 
         logger.info(f"DataNode '{self.node_id}' detenido.")
 
-    # ------------------------------------------------------------------
-    # COMUNICACIÓN CON COORDINADOR (REGISTER & HEARTBEAT)
-    # ------------------------------------------------------------------
+    # COMUNICACIÓN CON COORDINADOR (REGISTER, HEARTBEAT, REDIRECT, PEERS)
     def _send_to_coordinator(self, header: dict[str, Any]) -> Optional[dict[str, Any]]:
-        """Envía un mensaje al Coordinador activo; si falla, intenta el Standby."""
+        """Envía un mensaje al líder vigente, siguiendo REDIRECT y failover entre pares."""
         with self._lock:
             addrs = list(self._coord_addrs)
 
-        for addr in addrs:
+        tried: set[Tuple[str, int]] = set()
+        idx = 0
+        while idx < len(addrs):
+            addr = addrs[idx]
+            idx += 1
+            if addr in tried:
+                continue
+            tried.add(addr)
+
             try:
                 resp, _ = send_request(
-                    addr[0], addr[1], header, timeout=self.request_timeout
+                    addr[0], addr[1], header, timeout=min(self.request_timeout, 4.0)
                 )
-                with self._lock:
-                    if addr in self._coord_addrs:
-                        self._coord_addrs.remove(addr)
-                        self._coord_addrs.insert(0, addr)
-                return resp
             except (ProtocolError, ConnectionError, OSError):
                 continue
+
+            self._learn_peers(resp.get("peers"))
+
+            if str(resp.get("status", "")).upper() != "OK":
+                code = resp.get("error_code")
+                if code == "REDIRECT" and isinstance(resp.get("leader"), (list, tuple)):
+                    ldr = (str(resp["leader"][0]), int(resp["leader"][1]))
+                    self._promote_coord_addr(ldr)
+                    if ldr not in tried:
+                        addrs.insert(idx, ldr)
+                    continue
+                if code == "STANDBY_READ_ONLY":
+                    with self._lock:
+                        for candidate in self._coord_addrs:
+                            if candidate not in tried and candidate not in addrs:
+                                addrs.append(candidate)
+                    continue
+
+            self._promote_coord_addr(addr)
+            return resp
+
         return None
 
     def build_heartbeat_payload(self) -> dict[str, Any]:
@@ -270,7 +309,9 @@ class DataNodeAgent:
                 f"Registrado en Coordinador: marcos {resp.get('frame_start')}..{resp.get('frame_end')}"
             )
         elif resp:
-            logger.warning(f"Registro rechazado por Coordinador: {resp.get('error') or resp.get('message')}")
+            logger.warning(
+                f"Registro rechazado por Coordinador: {resp.get('error') or resp.get('message')}"
+            )
         return ok
 
     def send_heartbeat_once(self) -> bool:
@@ -302,9 +343,7 @@ class DataNodeAgent:
             if self._stop_event.wait(self.heartbeat_interval):
                 break
 
-    # ------------------------------------------------------------------
     # SERVIDOR TCP DE BLOQUES
-    # ------------------------------------------------------------------
     def _accept_loop(self) -> None:
         while not self._stop_event.is_set():
             srv = self._server_sock
@@ -318,9 +357,9 @@ class DataNodeAgent:
                 break
 
             worker = threading.Thread(
-             target=self._handle_client,
-             args=(conn,),
-             daemon=True,
+                target=self._handle_client,
+                args=(conn,),
+                daemon=True,
             )
             with self._lock:
                 self._active_handlers.add(worker)
@@ -395,7 +434,6 @@ class DataNodeAgent:
             return make_error_response("EINVAL", str(exc))
 
         data = payload
-        # Compatibilidad opcional si algún test envía data_b64 sin payload binario
         if not data and isinstance(req.get("data_b64"), str):
             try:
                 data = base64.b64decode(req["data_b64"].encode("ascii"), validate=True)
@@ -465,15 +503,9 @@ class DataNodeAgent:
         return make_ok_response({"block_id": block_id, "valid": valid})
 
     def _op_replicate_block(self, req: dict[str, Any]) -> dict[str, Any]:
-        """
-        Copia un bloque entre dos DataNodes para restaurar replicación tras una caída.
-        Soporta dos modos:
-          - PUSH: recibe target_host + target_port -> lee bloque local y hace PUT_BLOCK al destino.
-          - PULL: recibe source_host + source_port -> hace GET_BLOCK al origen y guarda local.
-        """
+        """Copia un bloque entre dos DataNodes (modo PUSH o PULL) para restaurar replicación."""
         expected_sha = req.get("expected_sha256") or req.get("sha256")
 
-        # Modo PUSH (Coordinador ordena al nodo sano empujar su bloque al nuevo destino)
         if req.get("target_host") and req.get("target_port"):
             src_raw = req.get("source_frame", req.get("frame", req.get("block_id")))
             dst_raw = req.get("target_frame", src_raw)
@@ -526,7 +558,6 @@ class DataNodeAgent:
             except (BlockNotFoundError, BlockCorruptedError, ProtocolError, ValueError) as exc:
                 return make_error_response("EIO", str(exc))
 
-        # Modo PULL (Coordinador ordena al nodo destino descargar el bloque desde el nodo sano)
         if req.get("source_host") and req.get("source_port"):
             src_raw = req.get("source_frame", req.get("frame"))
             dst_raw = req.get("target_frame", src_raw)
@@ -574,9 +605,6 @@ class DataNodeAgent:
         )
 
 
-# ----------------------------------------------------------------------
-# PUNTO DE ENTRADA CLI DEL DATANODE
-# ----------------------------------------------------------------------
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Agente DataNode del Sistema de Archivos Distribuido"
@@ -587,7 +615,7 @@ def main() -> int:
     parser.add_argument(
         "--advertise-host",
         default=None,
-        help="IP real que se anuncia al Coordinador y Clientes (clave en red multi-equipo)",
+        help="IP real anunciada al Coordinador y Clientes",
     )
     parser.add_argument("--port", type=int, default=None, help="Puerto TCP del DataNode")
     parser.add_argument(
@@ -605,13 +633,13 @@ def main() -> int:
         "--coordinator",
         metavar="HOST:PUERTO",
         default=None,
-        help="Dirección del Coordinador primario (sobrescribe config.json)",
+        help="Dirección del Coordinador primario o semilla",
     )
     parser.add_argument(
         "--standby",
         metavar="HOST:PUERTO",
         default=None,
-        help="Dirección del Coordinador Standby (sobrescribe config.json)",
+        help="Dirección de respaldo del Coordinador",
     )
     args = parser.parse_args()
 
@@ -644,7 +672,6 @@ def main() -> int:
     adv_host = args.advertise_host
     if not adv_host:
         cfg_adv = dn_cfg.get("advertise_host")
-        # Si conectamos a un coordinador remoto y config.json dejó 127.0.0.1, autodetectamos IP LAN
         if cfg_adv and not (
             cfg_adv in ("127.0.0.1", "localhost", "0.0.0.0")
             and coord_host not in ("127.0.0.1", "localhost")

@@ -1,13 +1,11 @@
 """
-coordinator/server.py
-Servidor TCP multihilo del Coordinador (NameNode) y modo Standby con auto-promoción.
-Orquesta:
-  - Registro dinámico y heartbeats de DataNodes.
-  - Transacciones atómicas de escritura (ALLOCATE_WRITE -> COMMIT_WRITE) + GC.
-  - Resolución de planes de lectura con failover automático (GET_FILE_PLAN).
-  - Comandos FS_CMD compatibles con client/api.py, client/cli.py y client/gui.py.
-  - Invalidación de PTEs (V=0) y re-replicación automática (REPLICATE_BLOCK).
-  - Recuperación completa desde WAL + Snapshots y replicación al Standby.
+Servidor TCP multihilo del Coordinador (NameNode) con soporte para:
+  - Clúster simétrico de N nodos candidatos con elección dinámica de líder (Bully).
+  - Resincronización completa para nodos tardíos/reincorporados (REGISTER_PEER / REQUEST_SYNC).
+  - Replicación FIFO de WAL y Snapshots a todos los pares candidatos (fan-out SYNC_META).
+  - Descubrimiento dinámico de pares (`peers`) y redirección automática (`REDIRECT`).
+  - Escrituras en modo degradado cuando queda 1 solo equipo + auto-curación al reconectar.
+  - Tolerancia a fallos de DataNodes (V=0 en PTEs + REPLICATE_BLOCK automático).
 """
 from __future__ import annotations
 
@@ -16,13 +14,13 @@ import logging
 import math
 import os
 import posixpath
+import queue
 import signal
 import socket
 import sys
 import threading
 import time
 import uuid
-import queue
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
@@ -85,6 +83,20 @@ def _normalize_dfs_path(path: str) -> str:
     return posixpath.normpath(clean)
 
 
+def _detect_local_ip(target_host: str, target_port: int) -> str:
+    if target_host in ("127.0.0.1", "localhost", "::1"):
+        return "127.0.0.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((target_host, int(target_port)))
+            ip = probe.getsockname()[0]
+            if ip and ip != "0.0.0.0":
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
 class CoordinatorServer:
     """Servidor TCP multihilo que coordina el sistema de archivos distribuido."""
 
@@ -100,6 +112,10 @@ class CoordinatorServer:
         bind_port: Optional[int] = None,
         primary_addr: Optional[Tuple[str, int]] = None,
         standby_addr: Optional[Tuple[str, int]] = None,
+        node_id: Optional[str] = None,
+        advertise_host: Optional[str] = None,
+        enable_election: bool = False,
+        election_interval: float = 1.0,
     ) -> None:
         self.config = config
         self.block_table = block_table
@@ -107,52 +123,149 @@ class CoordinatorServer:
         self.wal = wal
         self.monitor = monitor
         self.is_standby = is_standby
+        self.enable_election = enable_election
+        self.election_interval = float(election_interval)
 
-        self.primary_addr: Tuple[str, int] = primary_addr or config.coordinator_addr
-        self.standby_addr: Tuple[str, int] = standby_addr or config.standby_addr
+        self.node_id: str = (
+            str(node_id).strip()
+            if node_id
+            else ("coord_standby" if is_standby else "coord_primary")
+        )
+
+        self.primary_addr: Optional[Tuple[str, int]] = (
+            tuple(primary_addr) if primary_addr else config.coordinator_addr
+        )
+        self.standby_addr: Optional[Tuple[str, int]] = (
+            tuple(standby_addr) if standby_addr else (None if enable_election else config.standby_addr)
+        )
 
         if bind_host is not None:
             self.host = bind_host
         else:
-            self.host = self.standby_addr[0] if is_standby else self.primary_addr[0]
+            self.host = (
+                self.standby_addr[0]
+                if (is_standby and self.standby_addr)
+                else (self.primary_addr[0] if self.primary_addr else "0.0.0.0")
+            )
 
         if bind_port is not None:
             self.port = int(bind_port)
         else:
-            self.port = int(self.standby_addr[1] if is_standby else self.primary_addr[1])
+            self.port = int(
+                self.standby_addr[1]
+                if (is_standby and self.standby_addr)
+                else (self.primary_addr[1] if self.primary_addr else 5000)
+            )
+
+        if advertise_host and advertise_host != "0.0.0.0":
+            self.advertise_host = advertise_host
+        elif self.host and self.host != "0.0.0.0":
+            self.advertise_host = self.host
+        elif self.primary_addr:
+            self.advertise_host = _detect_local_ip(self.primary_addr[0], self.primary_addr[1])
+        else:
+            self.advertise_host = "127.0.0.1"
 
         self.block_size: int = int(config.block_size)
         self.replication_factor: int = int(config.replication_factor)
         self.allocation_ttl: float = float(config.get("allocation_ttl_sec", 60))
+        self.allow_degraded_writes: bool = bool(config.get("allow_degraded_writes", True))
 
         self.locks = LockManager()
         self._pending_tx: dict[str, PendingAllocation] = {}
         self._committed_tx: deque[str] = deque(maxlen=256)
         self._tx_lock = threading.Lock()
-        self._promote_lock = threading.Lock()
+        self._election_lock = threading.Lock()
+        self._peers_lock = threading.Lock()
+        self._re_rep_lock = threading.Lock()
+
+        # Registro de pares coordinadores candidatos: peer_id -> (host, port)
+        self.peers: dict[str, Tuple[str, int]] = {}
+        self._leader_id: Optional[str] = None if is_standby else self.node_id
+        self._coordinator_announced = threading.Event()
 
         self._server_sock: Optional[socket.socket] = None
         self._running = threading.Event()
         self._gc_thread: Optional[threading.Thread] = None
         self._standby_queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
         self._standby_thread: Optional[threading.Thread] = None
+        self._watch_thread: Optional[threading.Thread] = None
 
-        # Conectar callbacks de tolerancia a fallos en el monitor
         if self.monitor is not None:
             self.monitor.on_node_down = self._on_node_down
             self.monitor.on_node_up = self._on_node_up
 
-    # ------------------------------------------------------------------
-    # CICLO DE VIDA Y RECUPERACIÓN WAL/SNAPSHOT
-    # ------------------------------------------------------------------
+    @property
+    def self_addr(self) -> Tuple[str, int]:
+        return (self.advertise_host, self.port)
+
+    # GESTIÓN DE PARES Y RESPUESTAS ENRIQUECIDAS CON `peers`
+    def _merge_peers_map(self, peers_map: Optional[dict[str, Any]]) -> None:
+        if not isinstance(peers_map, dict):
+            return
+        with self._peers_lock:
+            for pid, raw_addr in peers_map.items():
+                if isinstance(raw_addr, (list, tuple)) and len(raw_addr) == 2:
+                    host, port = str(raw_addr[0]), int(raw_addr[1])
+                    if host and host != "0.0.0.0" and port > 0:
+                        self.peers[str(pid)] = (host, port)
+
+    def _get_peers_map(self) -> dict[str, list[Any]]:
+        with self._peers_lock:
+            return {pid: [addr[0], addr[1]] for pid, addr in self.peers.items()}
+
+    def _get_peer_addrs_list(self) -> list[list[Any]]:
+        """Devuelve lista ordenada [[host, port], ...] poniendo primero al líder vigente."""
+        ordered: list[Tuple[str, int]] = []
+        leader = self.self_addr if not self.is_standby else self.primary_addr
+        if leader and leader[0] not in ("", "0.0.0.0") and leader[1] > 0:
+            ordered.append((leader[0], int(leader[1])))
+
+        with self._peers_lock:
+            for pid in sorted(self.peers.keys()):
+                addr = self.peers[pid]
+                if addr not in ordered:
+                    ordered.append(addr)
+
+        if self.standby_addr and self.standby_addr not in ordered:
+            if self.standby_addr[0] not in ("", "0.0.0.0") and self.standby_addr[1] > 0:
+                ordered.append(self.standby_addr)
+
+        return [[h, p] for h, p in ordered]
+
+    def _get_replication_targets(self) -> list[Tuple[str, int]]:
+        """Retorna todos los coordinadores candidatos distintos de esta instancia."""
+        targets: list[Tuple[str, int]] = []
+        my_addrs = {self.self_addr, (self.host, self.port)}
+
+        with self._peers_lock:
+            for pid, addr in self.peers.items():
+                if pid == self.node_id or addr in my_addrs:
+                    continue
+                if addr not in targets:
+                    targets.append(addr)
+
+        if (
+            self.standby_addr
+            and self.standby_addr not in my_addrs
+            and self.standby_addr not in targets
+        ):
+            targets.append(self.standby_addr)
+
+        return targets
+
+    def _with_peers(self, resp: dict[str, Any]) -> dict[str, Any]:
+        """Adjunta la lista de pares conocidos a las respuestas OK para descubrimiento dinámico."""
+        if str(resp.get("status", "")).upper() == "OK":
+            resp["peers"] = self._get_peer_addrs_list()
+        return resp
+
+    # CICLO DE VIDA, UNIÓN AL CLÚSTER Y RECUPERACIÓN WAL/SNAPSHOT
     def start(self, blocking: bool = True) -> None:
-        """Recupera metadatos, abre el socket TCP e inicia monitor y GC."""
+        """Recupera metadatos, abre el socket TCP, se une al clúster e inicia servicios."""
         self._recover_state()
 
         self._running.set()
-        if not self.is_standby:
-            self._start_active_services()
-
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server_sock.bind((self.host, self.port))
@@ -160,29 +273,146 @@ class CoordinatorServer:
         self._server_sock.settimeout(0.5)
         self.port = int(self._server_sock.getsockname()[1])
 
-        role_label = "STANDBY" if self.is_standby else "PRIMARIO"
-        logger.info(f"Coordinador ({role_label}) escuchando en {self.host}:{self.port}")
+        with self._peers_lock:
+            self.peers[self.node_id] = self.self_addr
+
+        if not self.is_standby:
+            self.primary_addr = self.self_addr
+            self._leader_id = self.node_id
+            self._start_active_services()
+        else:
+            # Si arranca como candidato/standby y ya existe un líder vivo, sincroniza snapshot
+            if self.primary_addr and self.primary_addr != self.self_addr:
+                self._join_cluster_via_seed(self.primary_addr)
+            if self.enable_election:
+                self._start_leader_watcher()
+
+        role_label = "CANDIDATO/STANDBY" if self.is_standby else "LÍDER/PRIMARIO"
+        logger.info(
+            f"Coordinador '{self.node_id}' ({role_label}) escuchando en "
+            f"{self.host}:{self.port} (anunciado como {self.advertise_host}:{self.port})"
+        )
 
         if blocking:
             self._accept_loop()
         else:
             threading.Thread(
-                target=self._accept_loop, name=f"Coordinator-{role_label}", daemon=True
+                target=self._accept_loop,
+                name=f"Coordinator-{self.node_id}",
+                daemon=True,
             ).start()
 
     def _start_active_services(self) -> None:
-     if self.monitor is not None:
-         self.monitor.start()
-     if self._gc_thread is None or not self._gc_thread.is_alive():
-         self._gc_thread = threading.Thread(
-             target=self._gc_loop, name="GarbageCollector", daemon=True
-         )
-         self._gc_thread.start()
-     if self._standby_thread is None or not self._standby_thread.is_alive():
-         self._standby_thread = threading.Thread(
-             target=self._standby_sync_loop, name="StandbyReplicator", daemon=True
-         )
-         self._standby_thread.start()
+        if self.monitor is not None:
+            self.monitor.start()
+        if self._gc_thread is None or not self._gc_thread.is_alive():
+            self._gc_thread = threading.Thread(
+                target=self._gc_loop, name=f"GC-{self.node_id}", daemon=True
+            )
+            self._gc_thread.start()
+        if self._standby_thread is None or not self._standby_thread.is_alive():
+            self._standby_thread = threading.Thread(
+                target=self._standby_sync_loop,
+                name=f"PeerReplicator-{self.node_id}",
+                daemon=True,
+            )
+            self._standby_thread.start()
+
+    def _start_leader_watcher(self) -> None:
+        if self._watch_thread is None or not self._watch_thread.is_alive():
+            self._watch_thread = threading.Thread(
+                target=self._leader_watch_loop,
+                name=f"LeaderWatcher-{self.node_id}",
+                daemon=True,
+            )
+            self._watch_thread.start()
+
+    def _join_cluster_via_seed(self, seed_addr: Tuple[str, int]) -> bool:
+        """
+        Registra este candidato ante el líder (siguiendo REDIRECT si la semilla no es líder)
+        y descarga un snapshot completo para quedar 100 % sincronizado al instante.
+        """
+        target = tuple(seed_addr)
+        for _ in range(3):
+            try:
+                resp, _ = send_request(
+                    target[0],
+                    int(target[1]),
+                    {
+                        "action": Actions.REGISTER_PEER,
+                        "node_id": self.node_id,
+                        "host": self.advertise_host,
+                        "port": self.port,
+                    },
+                    timeout=3.0,
+                )
+            except Exception:
+                return False
+
+            if str(resp.get("status", "")).upper() == "OK":
+                self._merge_peers_map(resp.get("peers_map"))
+                leader = resp.get("leader")
+                if isinstance(leader, (list, tuple)) and len(leader) == 2:
+                    self.primary_addr = (str(leader[0]), int(leader[1]))
+                self._leader_id = resp.get("leader_id") or self._leader_id
+
+                snapshot = resp.get("snapshot")
+                if snapshot is not None:
+                    self._install_snapshot(snapshot)
+                logger.info(
+                    f"Candidato '{self.node_id}' sincronizado con líder "
+                    f"{self.primary_addr} (seq={self.wal.seq if self.wal else 0}, "
+                    f"pares={len(self.peers)})."
+                )
+                return True
+
+            if resp.get("error_code") == "REDIRECT" and resp.get("leader"):
+                leader = resp["leader"]
+                target = (str(leader[0]), int(leader[1]))
+                self.primary_addr = target
+                continue
+            return False
+        return False
+
+    def _sync_from_leader(self) -> bool:
+        """Descarga un snapshot completo del líder actual (resincronización ante brecha WAL)."""
+        if not self.primary_addr or self.primary_addr == self.self_addr:
+            return False
+        try:
+            resp, _ = send_request(
+                self.primary_addr[0],
+                int(self.primary_addr[1]),
+                {
+                    "action": Actions.REQUEST_SYNC,
+                    "node_id": self.node_id,
+                    "host": self.advertise_host,
+                    "port": self.port,
+                },
+                timeout=3.0,
+            )
+            if str(resp.get("status", "")).upper() == "OK":
+                self._merge_peers_map(resp.get("peers_map"))
+                if resp.get("snapshot") is not None:
+                    self._install_snapshot(resp["snapshot"])
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _install_snapshot(self, snapshot: dict[str, Any]) -> None:
+        with self.locks.global_lock():
+            if self.wal is not None:
+                self.wal.apply_replica_sync(snapshot=snapshot)
+            self.block_table.load_from_dict(snapshot.get("block_table", {}))
+            self.inodes.load_from_dict(snapshot.get("inodes", {}))
+
+    def _build_full_snapshot(self) -> dict[str, Any]:
+        return {
+            "last_seq": self.wal.seq if self.wal is not None else 0,
+            "timestamp": time.time(),
+            "block_table": self.block_table.to_dict(),
+            "inodes": self.inodes.to_dict(),
+        }
 
     def _accept_loop(self) -> None:
         while self._running.is_set():
@@ -205,24 +435,26 @@ class CoordinatorServer:
             ).start()
 
     def stop(self) -> None:
-     """Detiene ordenadamente el servidor, el monitor y los hilos auxiliares."""
-     logger.info("Deteniendo servidor Coordinador...")
-     self._running.clear()
-     self._standby_queue.put(None)
-     if self._standby_thread is not None and self._standby_thread.is_alive():
-         self._standby_thread.join(timeout=1.5)
-     if self.monitor is not None:
-         try:
-             self.monitor.stop()
-         except Exception as exc:
-             logger.warning(f"Error deteniendo monitor: {exc}")
+        """Detiene ordenadamente el servidor, el monitor y los hilos auxiliares."""
+        logger.info(f"Deteniendo Coordinador '{self.node_id}'...")
+        self._running.clear()
+        self._standby_queue.put(None)
+        if self._standby_thread is not None and self._standby_thread.is_alive():
+            self._standby_thread.join(timeout=1.5)
+        if self._watch_thread is not None and self._watch_thread.is_alive():
+            self._watch_thread.join(timeout=1.5)
+        if self.monitor is not None:
+            try:
+                self.monitor.stop()
+            except Exception as exc:
+                logger.warning(f"Error deteniendo monitor: {exc}")
 
-     if self._server_sock is not None:
-         try:
-             self._server_sock.close()
-         except OSError:
-             pass
-         self._server_sock = None
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
 
     def _recover_state(self) -> None:
         """Restaura snapshot y reproduce entradas pendientes del WAL en memoria."""
@@ -243,15 +475,8 @@ class CoordinatorServer:
                 for entry in entries:
                     self._apply_wal_entry(entry)
 
-                # Sincronizar nodos recuperados con el monitor
                 if self.monitor is not None:
-                    for nid, node in self.block_table.nodes.items():
-                        self.monitor.register_node(
-                            node_id=nid,
-                            host=node["host"],
-                            port=int(node["port"]),
-                            capacity_mb=float(node["capacity_mb"]),
-                        )
+                    self._seed_monitor_from_block_table()
 
             logger.info(
                 f"Estado recuperado desde persistencia: "
@@ -263,6 +488,27 @@ class CoordinatorServer:
         except Exception as exc:
             logger.exception(f"Error durante recuperación de metadatos: {exc}")
 
+    def _seed_monitor_from_block_table(self) -> None:
+        """Carga en NodeMonitor los DataNodes conocidos respetando su estado alive actual."""
+        if self.monitor is None:
+            return
+        for nid, node in self.block_table.nodes.items():
+            rec = self.monitor.register_node(
+                node_id=nid,
+                host=node["host"],
+                port=int(node["port"]),
+                capacity_mb=float(node["capacity_mb"]),
+            )
+            if not node.get("alive", True):
+                # Preservar nodos que ya estaban caídos antes del reinicio/promoción
+                with self.monitor._lock:
+                    if nid in self.monitor._nodes:
+                        self.monitor._nodes[nid]["status"] = "DOWN"
+                        self.monitor._nodes[nid]["state"] = "CAIDO"
+                        self.monitor._nodes[nid]["last_heartbeat"] = 0.0
+                        self.monitor._down_notified.add(nid)
+                _ = rec
+
     def _apply_wal_entry(self, entry: dict[str, Any]) -> None:
         """Reproduce de forma determinista una entrada WAL sobre block_table e inodes."""
         op = str(entry.get("op", "")).upper()
@@ -270,16 +516,20 @@ class CoordinatorServer:
 
         try:
             if op == "REGISTER_NODE":
-             fr = p.get("frame_range")
-             forced = (int(fr[0]), int(fr[1])) if isinstance(fr, (list, tuple)) and len(fr) == 2 else None
-             self.block_table.register_node(
-                 node_id=p["node_id"],
-                 host=p["host"],
-                 port=int(p["port"]),
-                 capacity_mb=int(p["capacity_mb"]),
-                 existing_blocks=p.get("existing_blocks", []),
-                 forced_frame_range=forced,
-             )
+                fr = p.get("frame_range")
+                forced = (
+                    (int(fr[0]), int(fr[1]))
+                    if isinstance(fr, (list, tuple)) and len(fr) == 2
+                    else None
+                )
+                self.block_table.register_node(
+                    node_id=p["node_id"],
+                    host=p["host"],
+                    port=int(p["port"]),
+                    capacity_mb=int(p["capacity_mb"]),
+                    existing_blocks=p.get("existing_blocks", []),
+                    forced_frame_range=forced,
+                )
             elif op == "COMMIT_WRITE":
                 path = p["path"]
                 existing = self.inodes.get_inode(path)
@@ -347,9 +597,298 @@ class CoordinatorServer:
         except Exception as exc:
             logger.warning(f"No se pudo reproducir entrada WAL op={op}: {exc}")
 
-    # ------------------------------------------------------------------
+    # ELECCIÓN DINÁMICA DE LÍDER (ALGORITMO BULLY)
+    def _ping_addr(self, addr: Optional[Tuple[str, int]], timeout: float = 1.0) -> Optional[dict[str, Any]]:
+        if not addr or addr == self.self_addr:
+            return None
+        try:
+            resp, _ = send_request(
+                addr[0], int(addr[1]), {"action": Actions.PING}, timeout=timeout
+            )
+            if str(resp.get("status", "")).upper() == "OK":
+                return resp
+        except Exception:
+            pass
+        return None
+
+    def _leader_watch_loop(self) -> None:
+        """Vigila periódicamente al líder actual; si cae, dispara elección Bully."""
+        while self._running.is_set():
+            if not self.is_standby:
+                time.sleep(self.election_interval)
+                continue
+
+            resp = self._ping_addr(self.primary_addr, timeout=1.0)
+            if resp is not None:
+                self._merge_peers_map(resp.get("peers_map"))
+                # Si el líder respondió como STANDBY (raro), seguir su líder real
+                if resp.get("role") == "STANDBY" and resp.get("leader"):
+                    ldr = resp["leader"]
+                    self.primary_addr = (str(ldr[0]), int(ldr[1]))
+            else:
+                logger.warning(
+                    f"Candidato '{self.node_id}' perdió contacto con líder "
+                    f"{self.primary_addr}. Iniciando elección Bully..."
+                )
+                self._run_bully_election()
+
+            time.sleep(self.election_interval)
+
+    def _run_bully_election(self) -> bool:
+        """
+        Algoritmo Bully orientado a disponibilidad:
+          - Prioridad: menor `node_id` alfabéticamente (ej. nodo_1 > nodo_2 > nodo_3).
+          - Consulta solo a los pares con mayor prioridad.
+          - Si alguno responde ALIVE, espera anuncio COORDINATOR.
+          - Si ninguno responde (incluso si somos el único nodo vivo), asume como LÍDER.
+        Retorna True si esta instancia quedó como LÍDER.
+        """
+        with self._election_lock:
+            if not self.is_standby:
+                return True
+
+            # Verificar una última vez si el líder actual ya volvió
+            if self._ping_addr(self.primary_addr, timeout=0.8) is not None:
+                return False
+
+            with self._peers_lock:
+                higher_peers = [
+                    (pid, addr)
+                    for pid, addr in sorted(self.peers.items())
+                    if pid < self.node_id and addr != self.self_addr
+                ]
+
+            self._coordinator_announced.clear()
+            higher_alive = False
+
+            for pid, addr in higher_peers:
+                try:
+                    resp, _ = send_request(
+                        addr[0],
+                        int(addr[1]),
+                        {
+                            "action": Actions.ELECTION,
+                            "candidate_id": self.node_id,
+                            "host": self.advertise_host,
+                            "port": self.port,
+                        },
+                        timeout=1.0,
+                    )
+                    if str(resp.get("status", "")).upper() == "OK" and resp.get("alive"):
+                        higher_alive = True
+                        if resp.get("leader"):
+                            ldr = resp["leader"]
+                            self.primary_addr = (str(ldr[0]), int(ldr[1]))
+                            self._leader_id = resp.get("leader_id")
+                            self._coordinator_announced.set()
+                            return False
+                except Exception:
+                    continue
+
+            if higher_alive:
+                # Esperar brevemente a que el par de mayor prioridad anuncie COORDINATOR
+                if self._coordinator_announced.wait(timeout=2.0):
+                    return False
+                # Si el par de mayor prioridad respondió pero no anunció líder, verificar si sigue vivo
+                if self._ping_addr(self.primary_addr, timeout=0.8) is not None:
+                    return False
+
+            # Ningún par de mayor prioridad está vivo -> esta instancia gana y se promueve
+            self._promote_to_leader()
+            return True
+
+    def _promote_to_leader(self) -> None:
+        """Promueve esta instancia a Líder/Primario y anuncia COORDINATOR a todos los pares."""
+        self.is_standby = False
+        self.primary_addr = self.self_addr
+        self._leader_id = self.node_id
+        # Evitar auto-envío en modo legacy si standby_addr apuntaba a nosotros mismos
+        if self.standby_addr in (self.self_addr, (self.host, self.port)):
+            self.standby_addr = None
+
+        with self.locks.global_lock():
+            self._seed_monitor_from_block_table()
+
+        self._start_active_services()
+
+        logger.warning(
+            f"ELECCIÓN GANADA / PROMOCIÓN: '{self.node_id}' ({self.advertise_host}:{self.port}) "
+            "asume el rol de LÍDER PRIMARIO del clúster."
+        )
+
+        # Difundir COORDINATOR a todos los demás pares conocidos
+        announcement = {
+            "action": Actions.COORDINATOR,
+            "leader_id": self.node_id,
+            "leader_host": self.advertise_host,
+            "leader_port": self.port,
+            "peers_map": self._get_peers_map(),
+        }
+        for target in self._get_replication_targets():
+            threading.Thread(
+                target=self._send_one_way,
+                args=(target[0], int(target[1]), announcement, 1.5),
+                daemon=True,
+            ).start()
+
+    @staticmethod
+    def _send_one_way(host: str, port: int, header: dict[str, Any], timeout: float) -> None:
+        try:
+            send_request(host, port, header, timeout=timeout)
+        except Exception:
+            pass
+
+    def _handle_register_peer(
+        self, header: dict[str, Any], addr: Tuple[str, int]
+    ) -> dict[str, Any]:
+        peer_id = str(header.get("node_id", "")).strip()
+        raw_host = str(header.get("host") or "").strip()
+        peer_host = addr[0] if (not raw_host or raw_host == "0.0.0.0") else raw_host
+        peer_port = int(header.get("port", 0))
+
+        if not peer_id or peer_port <= 0:
+            return make_error_response("EINVAL", "node_id y port requeridos en REGISTER_PEER")
+
+        if self.is_standby:
+            if self._ping_addr(self.primary_addr, timeout=0.8) is not None and self.primary_addr:
+                return make_error_response(
+                    "REDIRECT",
+                    "Este nodo es candidato; redirigiendo al líder actual.",
+                    extra={
+                        "leader": [self.primary_addr[0], self.primary_addr[1]],
+                        "peers": self._get_peer_addrs_list(),
+                    },
+                )
+            if not self._run_bully_election() and self.primary_addr:
+                return make_error_response(
+                    "REDIRECT",
+                    "Redirigiendo al líder electo.",
+                    extra={
+                        "leader": [self.primary_addr[0], self.primary_addr[1]],
+                        "peers": self._get_peer_addrs_list(),
+                    },
+                )
+
+        with self._peers_lock:
+            self.peers[peer_id] = (peer_host, peer_port)
+
+        with self.locks.global_lock():
+            snapshot = self._build_full_snapshot()
+
+        peers_map = self._get_peers_map()
+
+        # Difundir la lista actualizada de pares a los demás candidatos
+        update_msg = {
+            "action": Actions.COORDINATOR,
+            "leader_id": self.node_id,
+            "leader_host": self.advertise_host,
+            "leader_port": self.port,
+            "peers_map": peers_map,
+        }
+        for target in self._get_replication_targets():
+            if target != (peer_host, peer_port):
+                threading.Thread(
+                    target=self._send_one_way,
+                    args=(target[0], int(target[1]), update_msg, 1.5),
+                    daemon=True,
+                ).start()
+
+        logger.info(
+            f"Par coordinador registrado: '{peer_id}' ({peer_host}:{peer_port}) | "
+            f"total pares={len(self.peers)}"
+        )
+        return make_ok_response(
+            {
+                "leader_id": self.node_id,
+                "leader": [self.advertise_host, self.port],
+                "peers_map": peers_map,
+                "snapshot": snapshot,
+            },
+            message="Par registrado y sincronizado",
+        )
+
+    def _handle_request_sync(
+        self, header: dict[str, Any], addr: Tuple[str, int]
+    ) -> dict[str, Any]:
+        if self.is_standby:
+            return make_error_response("STANDBY_READ_ONLY", "Solo el líder entrega snapshots")
+
+        peer_id = str(header.get("node_id", "")).strip()
+        raw_host = str(header.get("host") or "").strip()
+        peer_port = int(header.get("port", 0))
+        if peer_id and peer_port > 0:
+            peer_host = addr[0] if (not raw_host or raw_host == "0.0.0.0") else raw_host
+            with self._peers_lock:
+                self.peers[peer_id] = (peer_host, peer_port)
+
+        with self.locks.global_lock():
+            snapshot = self._build_full_snapshot()
+
+        return make_ok_response(
+            {
+                "leader_id": self.node_id,
+                "leader": [self.advertise_host, self.port],
+                "peers_map": self._get_peers_map(),
+                "snapshot": snapshot,
+            }
+        )
+
+    def _handle_election(
+        self, header: dict[str, Any], addr: Tuple[str, int]
+    ) -> dict[str, Any]:
+        cand_id = str(header.get("candidate_id", "")).strip()
+        raw_host = str(header.get("host") or "").strip()
+        cand_port = int(header.get("port", 0))
+        if cand_id and cand_port > 0:
+            cand_host = addr[0] if (not raw_host or raw_host == "0.0.0.0") else raw_host
+            with self._peers_lock:
+                self.peers[cand_id] = (cand_host, cand_port)
+
+        if not self.is_standby:
+            return make_ok_response(
+                {
+                    "alive": True,
+                    "leader_id": self.node_id,
+                    "leader": [self.advertise_host, self.port],
+                }
+            )
+
+        # Somos candidato con mayor prioridad: respondemos ALIVE y lanzamos nuestra elección
+        threading.Thread(target=self._run_bully_election, daemon=True).start()
+        return make_ok_response({"alive": True})
+
+    def _handle_coordinator_announce(self, header: dict[str, Any]) -> dict[str, Any]:
+        leader_id = str(header.get("leader_id", "")).strip()
+        leader_host = str(header.get("leader_host", "")).strip()
+        leader_port = int(header.get("leader_port", 0))
+        self._merge_peers_map(header.get("peers_map"))
+
+        if leader_host and leader_port > 0 and (leader_host, leader_port) != self.self_addr:
+            was_leader = not self.is_standby
+            self.is_standby = True
+            self.primary_addr = (leader_host, leader_port)
+            self._leader_id = leader_id or self._leader_id
+            if leader_id:
+                with self._peers_lock:
+                    self.peers[leader_id] = (leader_host, leader_port)
+            self._coordinator_announced.set()
+
+            if was_leader and self.monitor is not None:
+                try:
+                    self.monitor.stop()
+                except Exception:
+                    pass
+            if self.enable_election:
+                self._start_leader_watcher()
+
+            logger.info(
+                f"Nuevo líder reconocido por '{self.node_id}': "
+                f"'{leader_id}' ({leader_host}:{leader_port})."
+            )
+
+        return make_ok_response({"acknowledged": True})
+
     # ATENCIÓN DE CONEXIONES Y DESPACHO DE MENSAJES
-    # ------------------------------------------------------------------
     def _handle_connection(
         self, conn: socket.socket, addr: Tuple[str, int]
     ) -> None:
@@ -362,7 +901,7 @@ class CoordinatorServer:
                     pass
                 header, payload = recv_message(conn)
                 response_header, response_payload = self.dispatch(header, payload, addr)
-                send_message(conn, response_header, response_payload)
+                send_message(conn, self._with_peers(response_header), response_payload)
             except (ConnectionError, ProtocolError) as exc:
                 logger.warning(f"Error de protocolo desde {addr}: {exc}")
                 try:
@@ -376,43 +915,6 @@ class CoordinatorServer:
                 except Exception:
                     pass
 
-    def _try_auto_promote(self) -> bool:
-        """
-        Si esta instancia es Standby y el Primario no responde a PING,
-        se auto-promueve a Coordinador PRIMARIO para mantener disponibilidad.
-        """
-        with self._promote_lock:
-            if not self.is_standby:
-                return True
-            try:
-                resp, _ = send_request(
-                    self.primary_addr[0],
-                    int(self.primary_addr[1]),
-                    {"action": Actions.PING},
-                    timeout=1.0,
-                )
-                if str(resp.get("status", "")).upper() == "OK":
-                    return False
-            except Exception:
-                pass
-
-            self.is_standby = False
-            with self.locks.global_lock():
-                if self.monitor is not None:
-                    for nid, node in self.block_table.nodes.items():
-                        self.monitor.register_node(
-                            node_id=nid,
-                            host=node["host"],
-                            port=int(node["port"]),
-                            capacity_mb=float(node["capacity_mb"]),
-                        )
-            self._start_active_services()
-            logger.warning(
-                "PROMOCIÓN AUTOMÁTICA: Coordinador primario caído; "
-                "esta instancia Standby asume el rol de PRIMARIO."
-            )
-            return True
-
     def dispatch(
         self,
         header: dict[str, Any],
@@ -422,20 +924,63 @@ class CoordinatorServer:
         action = str(header.get("action") or header.get("type") or "").upper()
 
         if action == Actions.PING:
-            return (
-                make_ok_response({"role": "STANDBY" if self.is_standby else "PRIMARY"}),
-                b"",
-            )
+            data: dict[str, Any] = {
+                "role": "STANDBY" if self.is_standby else "PRIMARY",
+                "node_id": self.node_id,
+                "peers_map": self._get_peers_map(),
+            }
+            if self.primary_addr:
+                data["leader"] = [self.primary_addr[0], self.primary_addr[1]]
+            return make_ok_response(data), b""
 
         if action == Actions.SYNC_META:
             return self._handle_sync_meta(header), b""
 
+        if action == Actions.REGISTER_PEER:
+            return self._handle_register_peer(header, addr), b""
+
+        if action == Actions.REQUEST_SYNC:
+            return self._handle_request_sync(header, addr), b""
+
+        if action == Actions.ELECTION:
+            return self._handle_election(header, addr), b""
+
+        if action == Actions.COORDINATOR:
+            return self._handle_coordinator_announce(header), b""
+
         if self.is_standby:
-            if not self._try_auto_promote():
+            # Si el líder actual sigue vivo, redirigir al cliente/DataNode hacia él
+            if self._ping_addr(self.primary_addr, timeout=0.8) is not None and self.primary_addr:
+                return (
+                    make_error_response(
+                        "REDIRECT",
+                        "Este nodo opera como candidato; redirigiendo al líder vigente.",
+                        extra={
+                            "leader": [self.primary_addr[0], self.primary_addr[1]],
+                            "peers": self._get_peer_addrs_list(),
+                        },
+                    ),
+                    b"",
+                )
+            # El líder murió: ejecutar elección Bully (o promoción inmediata si no hay pares mayores)
+            if not self._run_bully_election():
+                if self.primary_addr and self.primary_addr != self.self_addr:
+                    return (
+                        make_error_response(
+                            "REDIRECT",
+                            "Elección resuelta; redirigiendo al nuevo líder.",
+                            extra={
+                                "leader": [self.primary_addr[0], self.primary_addr[1]],
+                                "peers": self._get_peer_addrs_list(),
+                            },
+                        ),
+                        b"",
+                    )
                 return (
                     make_error_response(
                         "STANDBY_READ_ONLY",
-                        "Este nodo opera como Coordinador Standby; el primario sigue activo.",
+                        "Elección de líder en curso; reintente en breve.",
+                        extra={"peers": self._get_peer_addrs_list()},
                     ),
                     b"",
                 )
@@ -455,9 +1000,7 @@ class CoordinatorServer:
 
         return handler(), b""
 
-    # ------------------------------------------------------------------
     # REGISTRO Y HEARTBEATS DE DATANODES
-    # ------------------------------------------------------------------
     def _handle_register_node(
         self, header: dict[str, Any], addr: Tuple[str, int]
     ) -> dict[str, Any]:
@@ -510,6 +1053,14 @@ class CoordinatorServer:
                 },
             )
 
+        # Auto-curación: si había archivos escritos en modo degradado, completar sus réplicas
+        threading.Thread(
+            target=self._re_replicate_under_replicated,
+            args=(None,),
+            name=f"AutoHeal-{node_id}",
+            daemon=True,
+        ).start()
+
         logger.info(
             f"DataNode registrado: {node_id} ({node_host}:{node_port}) | "
             f"{capacity_mb} MB | Marcos {frame_range[0]}..{frame_range[1]}"
@@ -545,9 +1096,7 @@ class CoordinatorServer:
             )
         return make_ok_response({"timestamp": time.time()}, message="PONG")
 
-    # ------------------------------------------------------------------
     # TOLERANCIA A FALLOS: CAÍDA DE NODO + RE-REPLICACIÓN AUTOMÁTICA
-    # ------------------------------------------------------------------
     def _on_node_down(self, node_id: str, _snapshot: dict[str, Any]) -> None:
         """Apaga bit V=0 en las PTEs del nodo caído y dispara re-replicación en segundo plano."""
         with self.locks.global_lock():
@@ -567,7 +1116,7 @@ class CoordinatorServer:
         ).start()
 
     def _on_node_up(self, node_id: str, _snapshot: dict[str, Any]) -> None:
-        """Restaura estado ACTIVO y bit V=1 si un DataNode vuelve a responder."""
+        """Restaura estado ACTIVO, bit V=1 y dispara auto-curación de archivos sub-replicados."""
         with self.locks.global_lock():
             self.block_table.mark_node_up(node_id)
             updated_ptes = self.inodes.mark_node_frames_validity(node_id, valid=True)
@@ -577,101 +1126,113 @@ class CoordinatorServer:
             f"RECUPERACIÓN: DataNode '{node_id}' volvió en línea "
             f"({updated_ptes} PTEs restauradas a V=1)."
         )
+        threading.Thread(
+            target=self._re_replicate_under_replicated,
+            args=(None,),
+            name=f"AutoHealUp-{node_id}",
+            daemon=True,
+        ).start()
 
-    def _re_replicate_under_replicated(self, failed_node_id: str) -> None:
+    def _re_replicate_under_replicated(self, failed_node_id: Optional[str]) -> None:
         """Copia bloques sub-replicados desde nodos sobrevivientes hacia nodos sanos con espacio."""
-        with self.locks.global_lock():
-            tasks = self.inodes.get_under_replicated_pages(self.replication_factor)
-
-        if not tasks:
+        if not self._re_rep_lock.acquire(blocking=True):
             return
+        try:
+            with self.locks.global_lock():
+                tasks = self.inodes.get_under_replicated_pages(self.replication_factor)
 
-        for task in tasks:
-            src = task["healthy_replicas"][0]
-            exclude_nodes = set(task["healthy_nodes"])
-            exclude_nodes.add(failed_node_id)
+            if not tasks:
+                return
 
-            for _ in range(task["missing_count"]):
-                with self.locks.global_lock():
-                    dst = self.block_table.allocate_single_replica(
-                        exclude_nodes=exclude_nodes,
-                        page_num=task["page_num"],
-                    )
+            for task in tasks:
+                src = task["healthy_replicas"][0]
+                exclude_nodes = set(task["healthy_nodes"])
+                if failed_node_id:
+                    exclude_nodes.add(failed_node_id)
 
-                if dst is None:
-                    logger.warning(
-                        f"Auto-reparación diferida para {task['path']} (página {task['page_num']}): "
-                        "sin nodo alternativo con espacio libre; el archivo sigue accesible "
-                        "mediante la réplica sobreviviente."
-                    )
-                    break
-
-                exclude_nodes.add(dst["node_id"])
-                try:
-                    resp, _ = send_request(
-                        src["host"],
-                        int(src["port"]),
-                        {
-                            "action": Actions.REPLICATE_BLOCK,
-                            "source_frame": src["frame"],
-                            "target_frame": dst["frame"],
-                            "target_host": dst["host"],
-                            "target_port": int(dst["port"]),
-                            "expected_sha256": src.get("checksum"),
-                        },
-                        timeout=15.0,
-                    )
-                    if str(resp.get("status", "")).upper() != "OK":
-                        raise RuntimeError(resp.get("error") or resp.get("message") or "error")
-                except Exception as exc:
-                    logger.error(
-                        f"Fallo re-replicando {task['path']} pág {task['page_num']} "
-                        f"hacia {dst['node_id']}: {exc}"
-                    )
+                for _ in range(task["missing_count"]):
                     with self.locks.global_lock():
-                        self.block_table.release_frames([dst["frame"]])
-                    continue
+                        dst = self.block_table.allocate_single_replica(
+                            exclude_nodes=exclude_nodes,
+                            page_num=task["page_num"],
+                        )
 
-                dead_frame = task["dead_frames"].pop(0) if task["dead_frames"] else None
-                with self.locks.global_lock():
-                    new_pte = self.block_table.commit_single_replica(
-                        frame_id=dst["frame"],
-                        inode_id=task["inode_id"],
-                        page_num=task["page_num"],
-                        path=task["path"],
-                        checksum=src.get("checksum"),
-                        size=int(resp.get("size", src.get("size", 0))),
-                        permissions=task["permissions"],
-                    )
-                    self.inodes.add_replica_pte(
-                        inode_id=task["inode_id"],
-                        page_num=task["page_num"],
-                        new_pte=new_pte,
-                        replace_dead_frame=dead_frame,
-                    )
-                    self._persist_and_replicate(
-                        "REPLICATE_COMMIT",
-                        {
-                            "inode_id": task["inode_id"],
-                            "path": task["path"],
-                            "page_num": task["page_num"],
-                            "new_frame": dst["frame"],
-                            "old_frame": dead_frame,
-                            "checksum": src.get("checksum"),
-                            "size": int(resp.get("size", src.get("size", 0))),
-                            "permissions": task["permissions"],
-                        },
-                    )
+                    if dst is None:
+                        logger.warning(
+                            f"Auto-reparación diferida para {task['path']} (página {task['page_num']}): "
+                            "sin nodo alternativo con espacio libre; el archivo sigue accesible "
+                            "mediante la réplica sobreviviente."
+                        )
+                        break
 
-                logger.info(
-                    f"Auto-reparación exitosa: {task['path']} (página {task['page_num']}) "
-                    f"copiada de {src['node_id']} (marco {src['frame']}) -> "
-                    f"{dst['node_id']} (marco {dst['frame']})."
-                )
+                    exclude_nodes.add(dst["node_id"])
+                    try:
+                        resp, _ = send_request(
+                            src["host"],
+                            int(src["port"]),
+                            {
+                                "action": Actions.REPLICATE_BLOCK,
+                                "source_frame": src["frame"],
+                                "target_frame": dst["frame"],
+                                "target_host": dst["host"],
+                                "target_port": int(dst["port"]),
+                                "expected_sha256": src.get("checksum"),
+                            },
+                            timeout=15.0,
+                        )
+                        if str(resp.get("status", "")).upper() != "OK":
+                            raise RuntimeError(
+                                resp.get("error") or resp.get("message") or "error"
+                            )
+                    except Exception as exc:
+                        logger.error(
+                            f"Fallo re-replicando {task['path']} pág {task['page_num']} "
+                            f"hacia {dst['node_id']}: {exc}"
+                        )
+                        with self.locks.global_lock():
+                            self.block_table.release_frames([dst["frame"]])
+                        continue
 
-    # ------------------------------------------------------------------
+                    dead_frame = task["dead_frames"].pop(0) if task["dead_frames"] else None
+                    with self.locks.global_lock():
+                        new_pte = self.block_table.commit_single_replica(
+                            frame_id=dst["frame"],
+                            inode_id=task["inode_id"],
+                            page_num=task["page_num"],
+                            path=task["path"],
+                            checksum=src.get("checksum"),
+                            size=int(resp.get("size", src.get("size", 0))),
+                            permissions=task["permissions"],
+                        )
+                        self.inodes.add_replica_pte(
+                            inode_id=task["inode_id"],
+                            page_num=task["page_num"],
+                            new_pte=new_pte,
+                            replace_dead_frame=dead_frame,
+                        )
+                        self._persist_and_replicate(
+                            "REPLICATE_COMMIT",
+                            {
+                                "inode_id": task["inode_id"],
+                                "path": task["path"],
+                                "page_num": task["page_num"],
+                                "new_frame": dst["frame"],
+                                "old_frame": dead_frame,
+                                "checksum": src.get("checksum"),
+                                "size": int(resp.get("size", src.get("size", 0))),
+                                "permissions": task["permissions"],
+                            },
+                        )
+
+                    logger.info(
+                        f"Auto-reparación exitosa: {task['path']} (página {task['page_num']}) "
+                        f"copiada de {src['node_id']} (marco {src['frame']}) -> "
+                        f"{dst['node_id']} (marco {dst['frame']})."
+                    )
+        finally:
+            self._re_rep_lock.release()
+
     # FLUJO ATÓMICO DE ESCRITURA (ALLOCATE_WRITE -> COMMIT_WRITE)
-    # ------------------------------------------------------------------
     def _handle_allocate_write(self, header: dict[str, Any]) -> dict[str, Any]:
         raw_path = str(header.get("path", "")).strip()
         if not raw_path:
@@ -718,6 +1279,7 @@ class CoordinatorServer:
                 allocations = self.block_table.allocate_blocks(
                     num_pages=num_pages,
                     replication_factor=self.replication_factor,
+                    allow_degraded=self.allow_degraded_writes,
                 )
             except NoSpaceError as exc:
                 return make_error_response("ENOSPC", str(exc))
@@ -752,10 +1314,18 @@ class CoordinatorServer:
             for page_idx, page_reps in enumerate(allocations)
         ]
 
-        logger.info(
-            f"ALLOCATE_WRITE txn={txn_id[:8]} | path={remote_path} | "
-            f"{size_bytes} bytes ({num_pages} páginas x {self.replication_factor} réplicas)"
-        )
+        eff_rf = min((len(p["targets"]) for p in plan), default=0)
+        if num_pages > 0 and eff_rf < self.replication_factor:
+            logger.warning(
+                f"ALLOCATE_WRITE en modo degradado ({eff_rf} copia/bloque): "
+                f"{remote_path} se re-replicará al reconectar otro nodo."
+            )
+        else:
+            logger.info(
+                f"ALLOCATE_WRITE txn={txn_id[:8]} | path={remote_path} | "
+                f"{size_bytes} bytes ({num_pages} páginas x {eff_rf} réplicas)"
+            )
+
         return make_ok_response(
             {
                 "txn_id": txn_id,
@@ -783,8 +1353,6 @@ class CoordinatorServer:
                 "EINVAL", "La transacción no existe o expiró por timeout"
             )
 
-        # Soporta formato de client/api.py (`blocks: [{page, sha256, size, frames}]`)
-        # y formato simplificado (`checksums: [str]`)
         blocks_meta = header.get("blocks")
         if isinstance(blocks_meta, list):
             blocks_sorted = sorted(blocks_meta, key=lambda b: int(b["page"]))
@@ -867,9 +1435,7 @@ class CoordinatorServer:
         )
         return make_ok_response({"inode": inode_data}, message="Archivo confirmado")
 
-    # ------------------------------------------------------------------
     # PLAN DE LECTURA CON FAILOVER AUTOMÁTICO (GET_FILE_PLAN)
-    # ------------------------------------------------------------------
     def _handle_get_file_plan(self, header: dict[str, Any]) -> dict[str, Any]:
         remote_path = _normalize_dfs_path(str(header.get("path", "")))
 
@@ -900,9 +1466,7 @@ class CoordinatorServer:
             }
         )
 
-    # ------------------------------------------------------------------
     # COMANDOS DE METADATOS TIPO LINUX (FS_CMD)
-    # ------------------------------------------------------------------
     def _handle_fs_cmd(self, header: dict[str, Any]) -> dict[str, Any]:
         cmd = str(header.get("cmd", "")).strip().lower()
         raw_args = header.get("args", [])
@@ -1060,68 +1624,85 @@ class CoordinatorServer:
 
         return make_error_response("EINVAL", f"Comando FS desconocido: {cmd}")
 
-    # ------------------------------------------------------------------
-    # SINCRONIZACIÓN STANDBY, ROLLBACK Y GARBAGE COLLECTOR
-    # ------------------------------------------------------------------
+    # SINCRONIZACIÓN DE PARES (FAN-OUT FIFO), ROLLBACK Y GC
     def _handle_sync_meta(self, header: dict[str, Any]) -> dict[str, Any]:
-        """Recibe replicación de WAL o snapshot en el Coordinador Standby y actualiza RAM."""
+        """Recibe replicación de WAL o snapshot en un candidato y detecta brechas de secuencia."""
         if not self.is_standby:
             return make_error_response(
-                "EINVAL", "Solo el Coordinador Standby acepta SYNC_META"
+                "EINVAL", "Solo los nodos candidatos aceptan SYNC_META"
             )
+        self._merge_peers_map(header.get("peers_map"))
         entry = header.get("entry")
         snapshot = header.get("snapshot")
+        need_resync = False
 
         with self.locks.global_lock():
-            if self.wal is not None:
-                self.wal.apply_replica_sync(entry=entry, snapshot=snapshot)
             if snapshot is not None:
+                if self.wal is not None:
+                    self.wal.apply_replica_sync(snapshot=snapshot)
                 self.block_table.load_from_dict(snapshot.get("block_table", {}))
                 self.inodes.load_from_dict(snapshot.get("inodes", {}))
-            if entry is not None:
-                self._apply_wal_entry(entry)
 
-        return make_ok_response(message="Metadatos sincronizados en Standby")
+            if entry is not None:
+                prev_seq = self.wal.seq if self.wal is not None else 0
+                entry_seq = int(entry.get("seq", prev_seq + 1))
+
+                if entry_seq <= prev_seq:
+                    # Entrada duplicada ya aplicada
+                    pass
+                elif entry_seq > prev_seq + 1:
+                    # Brecha detectada (ej. candidato se perdió entradas): pedir snapshot completo
+                    need_resync = True
+                else:
+                    if self.wal is not None:
+                        self.wal.apply_replica_sync(entry=entry)
+                    self._apply_wal_entry(entry)
+
+        if need_resync:
+            threading.Thread(target=self._sync_from_leader, daemon=True).start()
+
+        return make_ok_response(message="Metadatos sincronizados")
 
     def _persist_and_replicate(self, op: str, payload: dict[str, Any]) -> None:
-     """Guarda en WAL, consolida snapshot periódico y encola envío FIFO al Standby."""
-     if self.wal is None:
-         return
-     entry = self.wal.append(op, payload)
+        """Guarda en WAL, consolida snapshot periódico y encola envío FIFO a todos los pares."""
+        if self.wal is None:
+            return
+        entry = self.wal.append(op, payload)
 
-     snapshot: Optional[dict[str, Any]] = None
-     if self.wal.ops_since_snapshot >= self.wal.snapshot_interval:
-         snapshot = self.wal.save_snapshot(
-             self.block_table.to_dict(), self.inodes.to_dict()
-         )
-         logger.info(f"Snapshot consolidado en disco (seq={self.wal.seq}).")
+        snapshot: Optional[dict[str, Any]] = None
+        if self.wal.ops_since_snapshot >= self.wal.snapshot_interval:
+            snapshot = self.wal.save_snapshot(
+                self.block_table.to_dict(), self.inodes.to_dict()
+            )
+            logger.info(f"Snapshot consolidado en disco (seq={self.wal.seq}).")
 
-     if self.standby_addr and not self.is_standby:
-         host, port = self.standby_addr
-         if (host, int(port)) != (self.host, self.port):
-             msg: dict[str, Any] = {"action": Actions.SYNC_META}
-             if snapshot is not None:
-                 msg["snapshot"] = snapshot
-             else:
-                 msg["entry"] = entry
-             self._standby_queue.put(msg)
+        if not self.is_standby:
+            msg: dict[str, Any] = {
+                "action": Actions.SYNC_META,
+                "peers_map": self._get_peers_map(),
+            }
+            if snapshot is not None:
+                msg["snapshot"] = snapshot
+            else:
+                msg["entry"] = entry
+            self._standby_queue.put(msg)
 
     def _standby_sync_loop(self) -> None:
-     """Envía entradas WAL y snapshots al Standby en orden estricto FIFO."""
-     while True:
-         msg = self._standby_queue.get()
-         try:
-             if msg is None:
-                 break
-             if not self._running.is_set() or not self.standby_addr:
-                 continue
-             host, port = self.standby_addr
-             try:
-                 send_request(host, int(port), msg, timeout=1.5)
-             except Exception:
-                 pass
-         finally:
-             self._standby_queue.task_done()
+        """Envía entradas WAL y snapshots en orden FIFO a TODOS los coordinadores candidatos."""
+        while True:
+            msg = self._standby_queue.get()
+            try:
+                if msg is None:
+                    break
+                if not self._running.is_set() or self.is_standby:
+                    continue
+                for host, port in self._get_replication_targets():
+                    try:
+                        send_request(host, int(port), msg, timeout=1.5)
+                    except Exception:
+                        pass
+            finally:
+                self._standby_queue.task_done()
 
     def _rollback_frames(self, frame_ids: list[int]) -> None:
         """Libera marcos en la tabla global y ordena DELETE_BLOCK a los DataNodes."""
@@ -1181,32 +1762,37 @@ class CoordinatorServer:
                 self._rollback_frames(tx.all_frame_ids())
 
 
-# ----------------------------------------------------------------------
-# PUNTO DE ENTRADA DEL COORDINADOR
-# ----------------------------------------------------------------------
+# PUNTO DE ENTRADA DEL COORDINADOR (MODO CLÁSICO O CON ELECCIÓN)
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Servidor Coordinador del Sistema de Archivos Distribuido"
     )
     parser.add_argument("--config", "-C", default=None, help="Ruta al archivo config.json")
+    parser.add_argument("--node-id", default=None, help="ID del coordinador (ej. nodo_1)")
     parser.add_argument("--host", default=None, help="IP de escucha (ej. 0.0.0.0 en LAN)")
+    parser.add_argument("--advertise-host", default=None, help="IP real anunciada a pares/clientes")
     parser.add_argument("--port", type=int, default=None, help="Puerto TCP de escucha")
     parser.add_argument(
         "--standby",
         action="store_true",
-        help="Ejecuta esta instancia como Coordinador Standby",
+        help="Ejecuta esta instancia como Coordinador candidato/Standby",
+    )
+    parser.add_argument(
+        "--enable-election",
+        action="store_true",
+        help="Activa vigilancia periódica y elección Bully automática",
     )
     parser.add_argument(
         "--primary",
         metavar="HOST:PUERTO",
         default=None,
-        help="Dirección del Coordinador primario (útil al correr Standby en otra PC)",
+        help="Dirección del Coordinador primario o semilla del clúster",
     )
     parser.add_argument(
         "--standby-addr",
         metavar="HOST:PUERTO",
         default=None,
-        help="Dirección del Coordinador Standby (útil al correr Primario en otra PC)",
+        help="Dirección del Coordinador Standby (modo clásico)",
     )
     parser.add_argument(
         "--metadata-dir",
@@ -1225,6 +1811,8 @@ def main() -> int:
     default_meta_dir = meta_cfg.get("dir", "coordinator_data")
     if args.metadata_dir:
         meta_dir = args.metadata_dir
+    elif args.node_id:
+        meta_dir = f"{default_meta_dir}_{args.node_id}"
     else:
         meta_dir = f"{default_meta_dir}_standby" if args.standby else default_meta_dir
 
@@ -1251,6 +1839,9 @@ def main() -> int:
         bind_port=args.port,
         primary_addr=primary_addr,
         standby_addr=standby_addr,
+        node_id=args.node_id,
+        advertise_host=args.advertise_host,
+        enable_election=args.enable_election,
     )
 
     def _signal_handler(_sig: int, _frame: Any) -> None:

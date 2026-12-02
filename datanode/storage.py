@@ -1,5 +1,4 @@
 """
-datanode/storage.py
 Gestiona el almacenamiento local de bloques de hasta 1 MB dentro de espacioCompartido,
 aplicando cuota estricta, integridad SHA-256, escritura atómica y seguridad multihilo.
 """

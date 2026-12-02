@@ -1,6 +1,5 @@
-"""client/gui.py — Integrante 4
-
-Interfaz gráfica ligera en Tkinter (solo biblioteca estándar).
+"""
+Interfaz gráfica ligera en Tkinter.
 
     python -m client.gui
     python -m client.gui --coordinator 192.168.1.10:5000

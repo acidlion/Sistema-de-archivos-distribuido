@@ -1,5 +1,4 @@
-"""client/cli.py — Integrante 4
-
+"""
 Intérprete de comandos estilo Linux. Se usa de tres formas:
 
     python -m client.cli                      # consola interactiva (dfs> )
@@ -282,13 +281,16 @@ class Shell:
 def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", "-C", help="ruta de config.json")
     parser.add_argument("--coordinator", metavar="HOST:PUERTO",
-                        help="dirección del Coordinador (sobrescribe config.json)")
+                        help="dirección del Coordinador o de cualquier nodo vivo")
+    parser.add_argument("--standby", metavar="HOST:PUERTO",
+                        help="dirección de respaldo opcional del Coordinador")
 
 
 def client_from_args(args) -> DFSClient:
     cfg = load_config(args.config)
     coord = parse_addr(args.coordinator) if args.coordinator else None
-    return DFSClient(cfg, coordinator=coord)
+    standby = parse_addr(args.standby) if getattr(args, "standby", None) else None
+    return DFSClient(cfg, coordinator=coord, standby=standby)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

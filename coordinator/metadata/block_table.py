@@ -1,7 +1,7 @@
 """
-coordinator/metadata/block_table.py
 Tabla Global de Marcos Físicos y Bitmap de Espacio Libre.
-Alineado con el contrato de coordinator/server.py, client/api.py y client/gui.py.
+Soporta rangos deterministas en recuperación WAL/Standby y escritura en modo
+degradado (R_eff = min(R, nodos_activos)) cuando queda 1 solo equipo vivo.
 """
 from __future__ import annotations
 
@@ -26,9 +26,7 @@ class BlockTable:
         # frame_id -> metadatos del marco
         self.frames: dict[int, dict[str, Any]] = {}
 
-    # ------------------------------------------------------------------
     # OPERACIONES DE BITMAP
-    # ------------------------------------------------------------------
     def _expand_bitmap(self, new_total_frames: int) -> None:
         required_bytes = math.ceil(new_total_frames / 8)
         if len(self.bitmap) < required_bytes:
@@ -47,9 +45,7 @@ class BlockTable:
         else:
             self.bitmap[byte_idx] &= ~(1 << bit_idx)
 
-    # ------------------------------------------------------------------
     # REGISTRO Y ESTADO DE NODOS
-    # ------------------------------------------------------------------
     def register_node(
         self,
         node_id: str,
@@ -61,8 +57,8 @@ class BlockTable:
     ) -> tuple[int, int]:
         """
         Asigna o recupera el rango contiguo de marcos físicos [start, end] para un DataNode.
-        Si se pasa `forced_frame_range` (recuperación WAL / Standby), respeta exactamente
-        ese rango para mantener correspondencia 1:1 con el Coordinador Primario.
+        Si se pasa `forced_frame_range` (recuperación WAL / sincronización entre pares),
+        respeta exactamente ese rango para mantener correspondencia 1:1 con el líder.
         """
         existing_blocks = existing_blocks or []
 
@@ -106,7 +102,7 @@ class BlockTable:
                 "inode_id": None,
                 "path": None,
                 "page_num": None,
-                "role": None,
+                "role": None,  # 'PRIMARY' o 'REPLICA'
                 "checksum": None,
                 "size": 0,
             }
@@ -142,9 +138,7 @@ class BlockTable:
         frame = self.frames.get(frame_id)
         return frame["node_id"] if frame else None
 
-    # ------------------------------------------------------------------
     # ASIGNACIÓN, CONFIRMACIÓN Y LIBERACIÓN DE MARCOS
-    # ------------------------------------------------------------------
     def _get_free_frames_by_node(
         self, exclude_nodes: Optional[set[str]] = None
     ) -> dict[str, list[int]]:
@@ -163,24 +157,38 @@ class BlockTable:
         return free_by_node
 
     def allocate_blocks(
-        self, num_pages: int, replication_factor: int = 2
+        self,
+        num_pages: int,
+        replication_factor: int = 2,
+        allow_degraded: bool = True,
     ) -> list[list[dict[str, Any]]]:
         """
         Reserva marcos primarios y de réplica en nodos distintos de forma balanceada.
-        Si num_pages == 0 (archivo vacío), retorna lista vacía [].
+        Si `allow_degraded=True` y hay menos nodos activos que `replication_factor`
+        (por ejemplo, solo queda 1 equipo conectado), reduce el factor efectivo a
+        min(replication_factor, nodos_activos) para no bloquear escrituras; la
+        auto-reparación restaurará el factor completo al reconectar otros equipos.
         """
         if num_pages == 0:
             return []
 
         free_by_node = self._get_free_frames_by_node()
+        if not free_by_node:
+            raise NoSpaceError("No hay DataNodes activos con espacio libre en el clúster.")
+
         if len(free_by_node) < replication_factor:
-            raise NoSpaceError(
-                f"Nodos activos insuficientes ({len(free_by_node)}) para "
-                f"factor de replicación {replication_factor}."
-            )
+            if allow_degraded:
+                effective_rf = len(free_by_node)
+            else:
+                raise NoSpaceError(
+                    f"Nodos activos insuficientes ({len(free_by_node)}) para "
+                    f"factor de replicación {replication_factor}."
+                )
+        else:
+            effective_rf = replication_factor
 
         total_free = sum(len(v) for v in free_by_node.values())
-        if total_free < num_pages * replication_factor:
+        if total_free < num_pages * effective_rf:
             raise NoSpaceError("Espacio libre insuficiente en el clúster distribuido.")
 
         allocations: list[list[dict[str, Any]]] = []
@@ -193,12 +201,16 @@ class BlockTable:
                     key=lambda nid: len(free_by_node[nid]),
                     reverse=True,
                 )
-                if len(candidate_nodes) < replication_factor:
+                if not candidate_nodes:
+                    raise NoSpaceError("Espacio libre agotado en todos los DataNodes activos.")
+
+                page_rf = min(effective_rf, len(candidate_nodes)) if allow_degraded else effective_rf
+                if len(candidate_nodes) < page_rf:
                     raise NoSpaceError(
                         "No hay suficientes nodos distintos con espacio libre para replicar."
                     )
 
-                selected_nodes = candidate_nodes[:replication_factor]
+                selected_nodes = candidate_nodes[:page_rf]
                 page_allocs: list[dict[str, Any]] = []
 
                 for rep_idx, nid in enumerate(selected_nodes):
@@ -397,9 +409,7 @@ class BlockTable:
 
         return targets_to_delete
 
-    # ------------------------------------------------------------------
     # CONSULTAS, VISTAS CLI/GUI Y SERIALIZACIÓN
-    # ------------------------------------------------------------------
     def get_frame_location(self, frame_id: int) -> Optional[dict[str, Any]]:
         """Resuelve la ubicación física (DataNode y archivo .bin) de un marco."""
         frame = self.frames.get(frame_id)
@@ -427,7 +437,7 @@ class BlockTable:
         self, monitor_status: Optional[list[dict[str, Any]]] = None
     ) -> list[dict[str, Any]]:
         """
-        Formatea la lista de nodos exactamente según el contrato de client/cli.py y client/gui.py:
+        Formatea la lista de nodos según el contrato de client/cli.py y client/gui.py:
         node_id, host, port, capacity_mb, used_mb, state ('ACTIVO' | 'CAIDO'), frame_start, frame_end.
         """
         mon_by_id = {m["node_id"]: m for m in (monitor_status or []) if "node_id" in m}

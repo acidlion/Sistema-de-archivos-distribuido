@@ -1,5 +1,4 @@
 """
-coordinator/monitor.py
 Vigila heartbeats de DataNodes, detecta caídas y recuperaciones, y dispara
 callbacks para invalidación de PTEs (V=0) y re-replicación automática.
 """
